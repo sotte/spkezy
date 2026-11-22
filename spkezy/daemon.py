@@ -90,12 +90,72 @@ def parse_arguments():
 
 ########################################################################################
 # Logging Configuration
+EVENT_LABELS = {
+    "config_loaded": "Loaded config",
+    "config_not_found": "No config file found",
+    "daemon_starting": "Starting daemon",
+    "audio_input_mode": "Selected audio input mode",
+    "model_download_required": "Model download required",
+    "model_loading_start": "Loading speech model",
+    "device_detected": "Detected compute device",
+    "model_loaded": "Speech model loaded",
+    "socket_server_started": "Started control socket",
+    "daemon_ready": "Daemon ready",
+    "recording_triggered": "Recording requested",
+    "recording_started": "Recording started",
+    "recording_stopped": "Recording stopped",
+    "transcription_started": "Transcription started",
+    "transcription_completed": "Transcription completed",
+    "transcript": "Transcript ready",
+    "copied_to_clipboard": "Copied transcript to clipboard",
+    "auto_typed": "Auto-typed transcript",
+    "ready_for_next_recording": "Ready for next recording",
+    "daemon_stopped": "Daemon stopped",
+}
+
+
+def configure_external_library_logging(debug: bool) -> None:
+    level = logging.WARNING if debug else logging.ERROR
+    for logger_name in [
+        "nemo_logger",
+        "nemo",
+        "lightning",
+        "pytorch_lightning",
+        "nv_one_logger",
+    ]:
+        logging.getLogger(logger_name).setLevel(level)
+
+
+def add_human_readable_event(_, __, event_dict: dict[str, Any]) -> dict[str, Any]:
+    event = event_dict.get("event")
+    if not isinstance(event, str):
+        return event_dict
+
+    event_dict["event_code"] = event
+    if event == "command_toggle":
+        action = event_dict.get("action")
+        event_dict["event"] = (
+            "Toggle received: start recording"
+            if action == "started"
+            else "Toggle received: stop recording"
+            if action == "stopped"
+            else "Toggle received"
+        )
+        return event_dict
+
+    event_dict["event"] = EVENT_LABELS.get(event, event.replace("_", " "))
+    return event_dict
+
+
 def configure_logging(debug: bool, log_file: str | None):
     """Configure structlog for console and optional file output."""
-    processors = [
+    configure_external_library_logging(debug)
+
+    processors: list[Any] = [
         structlog.contextvars.merge_contextvars,
         structlog.processors.add_log_level,
         structlog.processors.TimeStamper(fmt="iso"),
+        add_human_readable_event,
         # Use human-readable console output for stderr, JSON for file logging
         structlog.dev.ConsoleRenderer() if not log_file else structlog.processors.JSONRenderer(),
     ]
@@ -230,21 +290,34 @@ def auto_type_text(text: str, delay_ms: int, log=None):
 
 ########################################################################################
 # Model Loading
+MODEL_NAME = "nvidia/parakeet-tdt-0.6b-v3"
+HF_MODEL_CACHE_DIR = Path.home() / ".cache/huggingface/hub/models--nvidia--parakeet-tdt-0.6b-v3"
+
+
+def is_onnx_model_cached() -> bool:
+    from spkezy.onnx_inference import is_onnx_cached
+
+    return is_onnx_cached()
+
+
+def is_nemo_model_cached() -> bool:
+    snapshots_dir = HF_MODEL_CACHE_DIR / "snapshots"
+    return snapshots_dir.exists() and any(path.is_file() for path in snapshots_dir.rglob("*"))
+
+
 def load_model(force_cpu: bool, log: Any) -> tuple[Any, str]:
     """Load ASR model - uses ONNX cache if available, falls back to NeMo."""
     # Suppress warnings
     warnings.filterwarnings("ignore")
 
     # Try ONNX path first (much faster: ~4s vs ~30s)
-    from spkezy.onnx_inference import is_onnx_cached
-
-    if is_onnx_cached():
+    if is_onnx_model_cached():
         from spkezy.onnx_inference import load_onnx_model
 
         return load_onnx_model(log)
 
     # Fall back to NeMo
-    log.info("model_loading_start", model="nvidia/parakeet-tdt-0.6b-v3", backend="nemo")
+    log.info("model_loading_start", model=MODEL_NAME, backend="nemo")
 
     # Lazy imports - only load when actually starting daemon
     import nemo.collections.asr as nemo_asr
@@ -277,7 +350,7 @@ def load_model(force_cpu: bool, log: Any) -> tuple[Any, str]:
 
     # Load model
     t_start = time.perf_counter()
-    model = nemo_asr.models.ASRModel.from_pretrained("nvidia/parakeet-tdt-0.6b-v3")
+    model = nemo_asr.models.ASRModel.from_pretrained(MODEL_NAME)
     # Move to device
     model.to(device)
     model.eval()
@@ -460,9 +533,25 @@ def main():
     default_source = get_default_source_name()
     input_description = capture_target or default_source or "system-default"
 
+    if is_onnx_model_cached():
+        loading_message = "Loading speech model..."
+    elif is_nemo_model_cached():
+        loading_message = "Loading speech model (NeMo backend)..."
+    else:
+        loading_message = (
+            "First run: downloading ~2.5GB speech model. "
+            "Daemon will be ready when download finishes."
+        )
+        log.info(
+            "model_download_required",
+            model=MODEL_NAME,
+            cache_dir=str(HF_MODEL_CACHE_DIR),
+            size="~2.5GB",
+        )
+
     send_notification(
         "🥃 spkezy - Loading Model",
-        "Loading speech model...",
+        loading_message,
         not args.no_notifications,
         log,
     )

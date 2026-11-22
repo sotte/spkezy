@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 from pathlib import Path
 
 import pytest
@@ -89,6 +90,8 @@ def setup_main_dependencies(monkeypatch, args):
     )
     monkeypatch.setattr(daemon, "check_pw_record_available", lambda: None)
     monkeypatch.setattr(daemon, "get_default_source_name", lambda: "alsa_input.usb-FIFINE-00")
+    monkeypatch.setattr(daemon, "is_onnx_model_cached", lambda: False)
+    monkeypatch.setattr(daemon, "is_nemo_model_cached", lambda: True)
     return fake_log
 
 
@@ -167,6 +170,62 @@ def test_main_cli_input_device_overrides_config(monkeypatch):
 
     assert result == 0
     assert resolve_calls == ["alsa_input.usb-C920-02.analog-stereo"]
+
+
+def test_main_notifies_when_nemo_model_must_be_downloaded(monkeypatch):
+    args = make_args(no_notifications=False)
+    setup_main_dependencies(monkeypatch, args)
+    monkeypatch.setattr(
+        daemon,
+        "load_audio_config",
+        lambda log=None, data=None: AudioConfig(input_device="auto"),
+    )
+    monkeypatch.setattr(daemon, "is_nemo_model_cached", lambda: False)
+
+    notifications: list[tuple[str, str, bool]] = []
+
+    def fake_send_notification(title: str, message: str, enabled: bool = True, log=None):
+        notifications.append((title, message, enabled))
+
+    monkeypatch.setattr(daemon, "send_notification", fake_send_notification)
+    monkeypatch.setattr(daemon, "load_model", lambda force_cpu, log: (object(), "cpu"))
+
+    result = daemon.main()
+
+    assert result == 0
+    assert notifications[0] == (
+        "🥃 spkezy - Loading Model",
+        "First run: downloading ~2.5GB speech model. Daemon will be ready when download finishes.",
+        True,
+    )
+
+
+def test_configure_external_library_logging_defaults_to_error():
+    logger = logging.getLogger("nv_one_logger")
+    previous_level = logger.level
+    try:
+        daemon.configure_external_library_logging(debug=False)
+        assert logger.level == logging.ERROR
+    finally:
+        logger.setLevel(previous_level)
+
+
+def test_add_human_readable_event_rewrites_known_event():
+    event = daemon.add_human_readable_event(None, None, {"event": "daemon_ready"})
+
+    assert event["event"] == "Daemon ready"
+    assert event["event_code"] == "daemon_ready"
+
+
+def test_add_human_readable_event_rewrites_toggle_action():
+    event = daemon.add_human_readable_event(
+        None,
+        None,
+        {"event": "command_toggle", "action": "started"},
+    )
+
+    assert event["event"] == "Toggle received: start recording"
+    assert event["event_code"] == "command_toggle"
 
 
 def test_main_sends_error_notification_when_pw_record_missing(monkeypatch):
