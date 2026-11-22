@@ -58,7 +58,7 @@ Third-party library with simple API:
 from parakeet_stream import Parakeet
 
 pk = Parakeet()
-pk.preset('low_latency')  # 2-second latency
+pk.preset("low_latency")  # 2-second latency
 pk.transcribe_microphone(verbose=True)
 ```
 

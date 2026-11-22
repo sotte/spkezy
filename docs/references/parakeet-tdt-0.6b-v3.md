@@ -45,6 +45,7 @@ pip install -U nemo_toolkit['asr']
 
 ```python
 import nemo.collections.asr as nemo_asr
+
 asr_model = nemo_asr.models.ASRModel.from_pretrained(model_name="nvidia/parakeet-tdt-0.6b-v3")
 ```
 
@@ -55,17 +56,17 @@ wget https://dldata-public.s3.us-east-2.amazonaws.com/2086-149220-0033.wav
 ```
 
 ```python
-output = asr_model.transcribe(['2086-149220-0033.wav'])
+output = asr_model.transcribe(["2086-149220-0033.wav"])
 print(output[0].text)
 ```
 
 ### Transcription with timestamps
 
 ```python
-output = asr_model.transcribe(['2086-149220-0033.wav'], timestamps=True)
-word_timestamps = output[0].timestamp['word']
-segment_timestamps = output[0].timestamp['segment']
-char_timestamps = output[0].timestamp['char']
+output = asr_model.transcribe(["2086-149220-0033.wav"], timestamps=True)
+word_timestamps = output[0].timestamp["word"]
+segment_timestamps = output[0].timestamp["segment"]
+char_timestamps = output[0].timestamp["char"]
 
 for stamp in segment_timestamps:
     print(f"{stamp['start']}s - {stamp['end']}s : {stamp['segment']}")
@@ -74,8 +75,10 @@ for stamp in segment_timestamps:
 ### Long-form audio transcription (local attention)
 
 ```python
-asr_model.change_attention_model(self_attention_model="rel_pos_local_attn", att_context_size=[256, 256])
-output = asr_model.transcribe(['2086-149220-0033.wav'])
+asr_model.change_attention_model(
+    self_attention_model="rel_pos_local_attn", att_context_size=[256, 256]
+)
+output = asr_model.transcribe(["2086-149220-0033.wav"])
 print(output[0].text)
 ```
 
