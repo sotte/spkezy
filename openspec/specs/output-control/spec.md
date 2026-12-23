@@ -1,7 +1,8 @@
 # output-control Specification
 
 ## Purpose
-TBD - created by archiving change update-output-mode-config. Update Purpose after archive.
+Control whether and how spkezy types a transcript after copying it to the clipboard.
+
 ## Requirements
 ### Requirement: Configured post-clipboard action
 The system SHALL always copy transcripts to the clipboard and then execute a post-clipboard action configured in `config.toml`.

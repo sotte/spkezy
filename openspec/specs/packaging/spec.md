@@ -1,7 +1,8 @@
 # packaging Specification
 
 ## Purpose
-TBD - created by archiving change refactor-python-package. Update Purpose after archive.
+Provide a single Python package with separate client and daemon entry points and a shared socket path.
+
 ## Requirements
 ### Requirement: Package layout
 The project SHALL ship a `spkezy` Python package containing the runtime modules.

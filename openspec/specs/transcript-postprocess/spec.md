@@ -1,7 +1,8 @@
 # transcript-postprocess Specification
 
 ## Purpose
-TBD - created by archiving change add-llm-postprocess. Update Purpose after archive.
+Allow optional LLM cleanup while preserving the original transcript if the provider fails.
+
 ## Requirements
 ### Requirement: Optional LLM post-processing
 

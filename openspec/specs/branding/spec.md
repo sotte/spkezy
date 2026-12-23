@@ -1,7 +1,8 @@
 # branding Specification
 
 ## Purpose
-TBD - created by archiving change rebrand-to-spkezy. Update Purpose after archive.
+Keep the spkezy name consistent across documentation, commands and IPC while preserving upstream model names.
+
 ## Requirements
 ### Requirement: Project name must be "spkezy"
 
@@ -9,25 +10,13 @@ All user-facing documentation, configuration files, and code comments SHALL refe
 
 #### Scenario: User reads README.md
 
-```markdown
-# spkezy - automatic speech recognition (ASR) for Linux
-
-> **spkezy** stands for **Speakeasy** - because speech should be easy
-
-Free, open-source local AI dictation using NVIDIA NeMo Parakeet TDT 0.6B v3.
-```
-
-**Expected**: Title uses "spkezy", includes explanation of name origin, preserves model reference
+- **WHEN** a reader opens README.md
+- **THEN** the introduction names spkezy, explains the name and identifies the default model
 
 #### Scenario: Developer reads pyproject.toml
 
-```toml
-[project]
-name = "spkezy"
-description = "spkezy - free, open-source local AI dictation using NVIDIA NeMo Parakeet TDT 0.6B v3"
-```
-
-**Expected**: Package name is "spkezy", description includes both project name and model reference
+- **WHEN** a developer reads `pyproject.toml`
+- **THEN** the package name is `spkezy` and the description names the project and its models
 
 ### Requirement: Modules must live under the "spkezy" package
 
@@ -35,21 +24,13 @@ All Python runtime modules SHALL live under the `spkezy/` package directory for 
 
 #### Scenario: User lists Python package files
 
-```bash
-$ ls spkezy
-__init__.py  __main__.py  daemon.py  io.py  output.py  postprocess.py  runtime.py  stats.py
-```
-
-**Expected**: Runtime modules are contained within the spkezy package
+- **WHEN** a developer lists the Python source files
+- **THEN** all runtime modules are in `spkezy/`
 
 #### Scenario: Developer imports stats module in __main__.py
 
-```python
-# In spkezy/__main__.py
-from spkezy.stats import clear_stats, export_stats_json, show_stats
-```
-
-**Expected**: Import uses the spkezy package namespace
+- **WHEN** `__main__.py` imports the stats module
+- **THEN** the import uses the `spkezy` namespace
 
 ### Requirement: IPC socket must use "spkezy-daemon.sock" naming
 
@@ -57,27 +38,13 @@ The Unix socket for daemon communication SHALL be named `spkezy-daemon.sock` to 
 
 #### Scenario: Daemon starts and creates socket
 
-```python
-# In spkezy/runtime.py
-def get_socket_path(override: str | None = None) -> Path:
-    if override:
-        return Path(override)
-    runtime_dir = os.getenv("XDG_RUNTIME_DIR")
-    if runtime_dir:
-        return Path(runtime_dir) / "spkezy-daemon.sock"
-    return Path("/tmp") / "spkezy-daemon.sock"
-```
-
-**Expected**: Socket path uses `spkezy-daemon.sock` in both runtime and temp fallback locations
+- **WHEN** the daemon starts without a socket override
+- **THEN** it uses `spkezy-daemon.sock` in the runtime directory or `/tmp`
 
 #### Scenario: Client connects to daemon
 
-```python
-# In spkezy/__main__.py
-socket_path = get_socket_path()
-```
-
-**Expected**: Client uses the shared socket path helper
+- **WHEN** the client connects to the daemon
+- **THEN** it uses the shared socket path helper
 
 ### Requirement: AI model references must remain "Parakeet TDT"
 
@@ -85,20 +52,13 @@ References to the underlying NVIDIA NeMo model SHALL preserve "Parakeet" naming 
 
 #### Scenario: Documentation mentions the AI model
 
-```markdown
-Free, open-source local AI dictation using NVIDIA NeMo Parakeet TDT 0.6B v3.
-```
-
-**Expected**: Model name "Parakeet TDT 0.6B v3" is preserved
+- **WHEN** documentation names the default model
+- **THEN** it uses “Parakeet TDT 0.6B v3”
 
 #### Scenario: Code downloads model from Hugging Face
 
-```python
-# Model ID in code
-model_id = "nvidia/parakeet-tdt-0.6b-v3"
-```
-
-**Expected**: Model ID remains unchanged (external dependency, not our branding)
+- **WHEN** the daemon downloads Parakeet from Hugging Face
+- **THEN** it requests `nvidia/parakeet-tdt-0.6b-v3`
 
 ### Requirement: Makefile commands must reference correct filenames
 
@@ -106,30 +66,18 @@ All Makefile targets SHALL invoke renamed Python modules with correct paths.
 
 #### Scenario: User runs "make daemon"
 
-```makefile
-daemon: ## Start daemon
- $(UV_RUN) spkezy-daemon
-```
-
-**Expected**: Executes spkezy-daemon
+- **WHEN** someone runs `make daemon`
+- **THEN** Make runs `spkezy-daemon`
 
 #### Scenario: User runs "make toggle"
 
-```makefile
-toggle: ## Toggle recording (start if idle, stop if recording)
- $(UV_RUN) spkezy toggle
-```
-
-**Expected**: Executes spkezy with toggle argument
+- **WHEN** someone runs `make toggle`
+- **THEN** Make runs `spkezy toggle`
 
 #### Scenario: User runs "make stats"
 
-```makefile
-stats: ## Show usage statistics and activity heatmap
- $(UV_RUN) spkezy stats
-```
-
-**Expected**: Executes spkezy stats
+- **WHEN** someone runs `make stats`
+- **THEN** Make runs `spkezy stats`
 
 ### Requirement: README must explain name origin
 
@@ -137,13 +85,8 @@ The README SHALL clearly state that "spkezy" stands for "Speakeasy" to avoid con
 
 #### Scenario: New user reads README for first time
 
-```markdown
-# spkezy - automatic speech recognition (ASR) for Linux
-
-> **spkezy** stands for **Speakeasy** - because speech should be easy
-```
-
-**Expected**: Name explanation appears prominently at top of README
+- **WHEN** a reader opens the README
+- **THEN** the introduction explains that spkezy stands for Speakeasy
 
 ### Requirement: Example configurations must use realistic paths
 
@@ -151,4 +94,5 @@ Documentation examples SHALL NOT hardcode specific user paths like `/home/stefan
 
 #### Scenario: User reads Hyprland integration example
 
-```markdown
+- **WHEN** a reader checks the Hyprland example
+- **THEN** it uses a configurable project path, not a personal home directory

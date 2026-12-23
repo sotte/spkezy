@@ -1,7 +1,8 @@
 # testing Specification
 
 ## Purpose
-TBD - created by archiving change add-pytest-unit-tests. Update Purpose after archive.
+Keep unit tests fast and reproducible without requiring a microphone or model downloads.
+
 ## Requirements
 ### Requirement: Pytest unit testing framework
 The project SHALL use pytest to run unit tests for internal logic.

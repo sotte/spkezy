@@ -1,7 +1,8 @@
 # stats Specification
 
 ## Purpose
-TBD - created by archiving change improve-stats-heatmap. Update Purpose after archive.
+Show daily dictation activity and let people disable transcript storage without losing usage statistics.
+
 ## Requirements
 ### Requirement: Activity heatmap uses block characters
 
