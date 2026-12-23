@@ -41,6 +41,17 @@ def test_state_manager_can_signal_start_and_stop_events():
     assert manager.wait_for_stop(timeout=0.01) is True
 
 
+def test_stop_during_failed_turn_does_not_cancel_next_recording() -> None:
+    manager = io.StateManager()
+    manager.set_state(io.DaemonState.RECORDING)
+    manager.signal_stop()
+    manager.set_state(io.DaemonState.IDLE)
+    manager.set_state(io.DaemonState.RECORDING)
+    assert not manager.wait_for_stop(timeout=0)
+    manager.signal_stop()
+    assert manager.wait_for_stop(timeout=0)
+
+
 def test_state_manager_shutdown_request_is_reported():
     manager = io.StateManager()
 

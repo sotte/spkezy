@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import logging
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 from spkezy import daemon
@@ -93,6 +95,58 @@ def setup_main_dependencies(monkeypatch, args):
     monkeypatch.setattr(daemon, "is_onnx_model_cached", lambda: False)
     monkeypatch.setattr(daemon, "is_nemo_model_cached", lambda: True)
     return fake_log
+
+
+@pytest.mark.parametrize("failure", [None, "disconnect", "eof"])
+def test_nemotron_uses_only_complete_turns_and_returns_to_idle(
+    monkeypatch: pytest.MonkeyPatch, failure: str | None
+) -> None:
+    setup_main_dependencies(monkeypatch, make_args())
+    manager = MagicMock()
+    manager.is_shutdown_requested.return_value = False
+    manager.wait_for_start.side_effect = [True, False]
+    manager.wait_for_stop.side_effect = [False, False, False] if failure == "eof" else [False, True]
+    capture = MagicMock()
+    capture.stdout.read.side_effect = [b"audio", b""]
+    config = {
+        "dictation": {
+            "backend": "nemotron",
+            "phrases": ["Hormus"],
+            "replacements": {"homus": "Hormus"},
+        }
+    }
+    model = MagicMock(spec=daemon.nemotron.Nemotron)
+    stream = MagicMock()
+    model.stream.return_value = nullcontext(stream)
+    if failure == "disconnect":
+        stream.finish.side_effect = ConnectionError("disconnected")
+    else:
+        stream.finish.return_value = "Homus"
+    serve = MagicMock(return_value=nullcontext(model))
+    output = MagicMock()
+    stats = MagicMock()
+    monkeypatch.setattr(daemon, "StateManager", lambda: manager)
+    monkeypatch.setattr(daemon, "load_toml_config", lambda log: config)
+    monkeypatch.setattr(daemon.nemotron, "serve", serve)
+    monkeypatch.setattr(daemon, "start_capture", lambda **kwargs: capture)
+    monkeypatch.setattr(daemon, "stop_capture", lambda *args, **kwargs: b"tail")
+    monkeypatch.setattr(daemon, "handle_transcript_output", output)
+    monkeypatch.setattr(daemon, "record_stats", stats)
+
+    assert daemon.main() == 0
+    serve.assert_called_once_with({"Hormus": 1})
+    expected = [b"audio"] if failure == "eof" else [b"audio", b"tail"]
+    assert [call.args[0] for call in stream.send.call_args_list] == expected
+    if failure == "eof":
+        stream.finish.assert_not_called()
+    manager.set_state.assert_called_with(daemon.DaemonState.IDLE)
+    if failure:
+        output.assert_not_called()
+        stats.assert_not_called()
+    else:
+        output.assert_called_once()
+        assert output.call_args.args == ("Hormus",)
+        stats.assert_called_once()
 
 
 def test_main_exits_when_pw_record_not_found(monkeypatch):

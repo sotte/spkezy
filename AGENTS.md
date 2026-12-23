@@ -1,6 +1,6 @@
 # spkezy
 
-Free, open-source local AI dictation using NVIDIA NeMo Parakeet TDT 0.6B v3.
+Local Linux dictation with Parakeet TDT v3 by default and optional Nemotron streaming.
 
 ## Setup and Usage
 
@@ -32,6 +32,8 @@ make chores            # Run all checks, fixes, tests
 │   ├── capture.py          # PipeWire audio capture (pw-record subprocess)
 │   ├── daemon.py           # Daemon loop, recording, transcription
 │   ├── io.py               # Unix socket server + client send logic
+│   ├── nemotron.py         # Streaming server, sessions and vocabulary
+│   ├── onnx_inference.py   # Parakeet ONNX inference
 │   ├── output.py           # Output config + clipboard/autotype helpers
 │   ├── postprocess.py      # LLM post-processing config + client
 │   ├── runtime.py          # XDG paths + socket/config helpers
@@ -47,12 +49,14 @@ make chores            # Run all checks, fixes, tests
 - State machine: idle → recording → transcribing → idle
 - Unix socket IPC at `$XDG_RUNTIME_DIR/spkezy-daemon.sock`
 - PipeWire (`pw-record`) captures 16kHz mono PCM audio
-- NeMo model transcribes to text
+- Parakeet transcribes a temporary WAV after stop. Nemotron streams to a daemon-owned loopback server and publishes only final text after stop.
+- For Nemotron setup, vocabulary and rollback, see the README streaming dictation section and `contrib/nemo-speech.nix`.
 - Output to clipboard (pyperclip) with optional auto-type
 
 **Dependencies:**
 
-- NeMo Toolkit, PyTorch (CPU or CUDA builds)
+- Parakeet: ONNX Runtime or NeMo Toolkit and PyTorch (CPU or CUDA)
+- Nemotron: websockets and the pinned NeMo-Speech.cpp CPU runtime
 - pyperclip, structlog, rich
 - System: PipeWire (pw-record), notify-send, xclip/wl-clipboard
 

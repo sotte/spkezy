@@ -1,6 +1,10 @@
 # `spkezy` - automatic speech recognition (ASR) for Linux on your computer
 
-**spkezy** stands for **speakeasy**, it is an open-source local automatic speech recognition tool using [NVIDIA NeMo Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3).
+**spkezy** (speakeasy) is a local dictation tool for Linux.
+[Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)
+transcribes after you stop. The optional
+[Nemotron 3.5 ASR Streaming 0.6B](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)
+backend transcribes while you speak and delivers the result when you stop.
 
 > This project is [home cooked software](https://www.robinsloan.com/notes/home-cooked-app/).
 > But of course, you are free to use it as you wish.
@@ -8,7 +12,8 @@
 
 **Features**:
 
-- 🚀 Fast speech-to-text with Parakeet on CPU or GPU
+- CPU or GPU dictation with Parakeet (default)
+- Optional CPU streaming with phrase boosts and spelling corrections
 - 🧠 Always-ready daemon keeps the model warm for low latency
 - ⌨️ One-command start/stop toggle for quick dictation
 - 📋 Copies transcripts to your clipboard (optional auto-type)
@@ -22,12 +27,12 @@
 # Install dependencies
 uv sync
 
-# Run via uv
+# Start one daemon in a separate terminal
 uv run spkezy-daemon
 
 # Start recording
 uv run spkezy toggle
-# End recording, start transcription, and copy result to clipboard
+# Stop recording and copy the result to the clipboard
 uv run spkezy toggle
 ```
 
@@ -43,6 +48,54 @@ make export-onnx
 This creates a local cache in `~/.cache/spkezy/onnx_consolidated/` and reduces
 startup from roughly **30s to ~4s** on CPU while keeping transcription quality aligned
 with the NeMo path.
+
+### Streaming dictation on NixOS (optional, x86-64 CPU)
+
+Choose Nemotron for less waiting after stop, not for higher accuracy.
+Parakeet has lower published English and German word error rates.
+See the [benchmarks and limitations](docs/asr-comparison.md).
+This mode is for short dictation, not meetings or live captions.
+
+Install the pinned NeMo-Speech.cpp runtime and Nemotron 3.5 Q8 model once per machine:
+
+```bash
+data="${XDG_DATA_HOME:-$HOME/.local/share}/spkezy"
+mkdir -p "$data"
+nix-build contrib/nemo-speech.nix -o "$data/nemotron"
+```
+
+Add these sections to `~/.config/spkezy/config.toml`:
+
+```toml
+[dictation]
+backend = "nemotron"
+
+[dictation.boost]
+PipeWire = 1.75
+NixOS = 1.5
+spkezy = 1.5
+
+[dictation.replacements]
+"pipe wire" = "PipeWire"
+```
+
+Both tables are optional. Boosts must be greater than 0 and at most 5. Start
+low: higher weights can insert unrelated terms. An optional `phrases` list under
+`[dictation]` uses boost 1 unless overridden. Replacements match whole words or phrases,
+ignore case and run once after optional LLM cleanup, before output and stats.
+Quote phrases with spaces or dots, e.g. `"Nix OS" = "NixOS"`.
+Both tables apply only to Nemotron.
+
+Restart the existing daemon. For the bundled systemd unit, run
+`systemctl --user restart spkezy-daemon`. Use the actual unit name if you
+manage it separately. Do not start a second daemon.
+
+The daemon starts and stops its own loopback server. It streams PipeWire audio
+during dictation, detects the language automatically and sends only the final
+text to the usual output after stop. Phrase boosting needs no LLM. The Nix
+package pins a tokenizer-equipped model because the v0.3.1 default download
+ignores phrase boosts. Set `backend = "parakeet"` and restart to restore the default.
+If the runtime or weights are missing, startup fails instead of downloading a model.
 
 ### Auto-start on login (optional)
 
@@ -67,7 +120,10 @@ Location: `$XDG_CONFIG_HOME/spkezy/config.toml` (or `~/.config/spkezy/config.tom
 
 ```toml
 [audio]                         # See "Audio Input" section
-input_device = "auto"          # "auto" | "default" | exact device name | numeric id
+input_device = "auto"          # "auto" | "default" | PipeWire source name
+
+[dictation]
+backend = "parakeet"           # "parakeet" | "nemotron" (install first)
 
 [output]                        # See "Output Behavior" section
 post_clipboard_action = "none"  # "none" | "autotype" (see Output Behavior)
@@ -184,6 +240,9 @@ Replace `/path/to/spkezy` with your installation directory.
 
 ## Development
 
+Run `make chores` for lint, formatting, type checks and tests. Run `make test-all`
+for the full suite. The Nemotron unit tests do not require downloaded models.
+
 ```folder-structure
 .
 ├── spkezy/
@@ -193,6 +252,8 @@ Replace `/path/to/spkezy` with your installation directory.
 │   ├── capture.py          # PipeWire audio capture (pw-record subprocess)
 │   ├── daemon.py           # Daemon loop, recording, transcription
 │   ├── io.py               # Unix socket server + client send logic
+│   ├── nemotron.py         # Streaming server, sessions and vocabulary
+│   ├── onnx_inference.py   # Parakeet ONNX inference
 │   ├── output.py           # Output config + clipboard/autotype helpers
 │   ├── postprocess.py      # LLM post-processing config + client
 │   ├── runtime.py          # XDG paths + socket/config helpers

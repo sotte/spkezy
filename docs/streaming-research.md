@@ -1,5 +1,7 @@
 # Streaming Transcription Research
 
+> Historical notes on buffered Parakeet inference. The current [streaming backend](../README.md#streaming-dictation-on-nixos-optional-x86-64-cpu) uses Nemotron, not the approaches below.
+
 Research into adding real-time/streaming transcription to spkezy using Parakeet TDT 0.6B v3.
 
 ## Summary

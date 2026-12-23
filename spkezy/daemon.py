@@ -3,7 +3,6 @@
 
 import argparse
 import logging
-import os
 import signal
 import subprocess
 import sys
@@ -11,11 +10,14 @@ import tempfile
 import time
 import warnings
 import wave
+from collections.abc import Callable
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from typing import Any
 
 import structlog
 
+from spkezy import nemotron
 from spkezy.audio import load_audio_config, resolve_capture_target
 from spkezy.capture import (
     SAMPLE_RATE,
@@ -365,19 +367,21 @@ def load_model(force_cpu: bool, log: Any) -> tuple[Any, str]:
 # Audio Recording
 def record_audio(
     state_manager: StateManager,
+    on_chunk: Callable[[bytes], None],
+    require_stop: bool = False,
     sample_rate: int = SAMPLE_RATE,
     capture_target: str | None = None,
     log: Any | None = None,
-) -> bytes | None:
+) -> bool:
     """Record audio via pw-record until stop event or shutdown."""
     try:
         proc = start_capture(sample_rate=sample_rate, target=capture_target, log=log)
     except Exception as e:
         if log:
             log.error("capture_start_failed", error=str(e))
-        return None
+        return False
 
-    frames: list[bytes] = []
+    chunks = 0
 
     if log:
         log.info("recording_started", target=capture_target or "system-default")
@@ -388,20 +392,24 @@ def record_audio(
         while not state_manager.is_shutdown_requested():
             if state_manager.wait_for_stop(timeout=0):
                 if log:
-                    log.info("recording_stopped", chunks=len(frames))
+                    log.info("recording_stopped", chunks=chunks)
                 break
 
             assert proc.stdout is not None
             chunk = proc.stdout.read(2048)
             if not chunk:
+                if require_stop and not state_manager.wait_for_stop(timeout=0):
+                    raise RuntimeError("Audio capture ended before stop. Dictation discarded.")
                 break
-            frames.append(chunk)
+            on_chunk(chunk)
+            chunks += 1
     finally:
         remaining = stop_capture(proc, log=log)
-        if remaining:
-            frames.append(remaining)
-
-    return b"".join(frames) if frames else None
+    if state_manager.is_shutdown_requested():
+        return False
+    if remaining:
+        on_chunk(remaining)
+    return bool(chunks or remaining)
 
 
 def save_audio_to_wav(audio_data: bytes, sample_rate: int = 16000) -> str:
@@ -486,7 +494,12 @@ def copy_to_clipboard(text: str, log):
 
 ########################################################################################
 # MAIN
-def main():
+def main() -> int:
+    with ExitStack() as stack:
+        return _main(stack)
+
+
+def _main(stack: ExitStack) -> int:
     startup_start = time.perf_counter()
     args = parse_arguments()
 
@@ -507,6 +520,7 @@ def main():
     try:
         output_config = load_output_config(log, data=config_data)
         audio_config = load_audio_config(log, data=config_data)
+        vocabulary = nemotron.load_dictation_config(config_data)
     except ValueError as exc:
         error_message = str(exc)
         log.error("config_invalid", error=error_message)
@@ -533,7 +547,9 @@ def main():
     default_source = get_default_source_name()
     input_description = capture_target or default_source or "system-default"
 
-    if is_onnx_model_cached():
+    if vocabulary is not None:
+        loading_message = "Loading Nemotron (CPU)..."
+    elif is_onnx_model_cached():
         loading_message = "Loading speech model..."
     elif is_nemo_model_cached():
         loading_message = "Loading speech model (NeMo backend)..."
@@ -557,7 +573,12 @@ def main():
     )
 
     try:
-        model, device = load_model(args.cpu, log)
+        if vocabulary is None:
+            model, device = load_model(args.cpu, log)
+        else:
+            model = stack.enter_context(nemotron.serve(vocabulary.boost))
+            device = "cpu"
+            log.info("model_loaded", backend="nemotron", device=device)
     except Exception as e:
         error_message = str(e)
         log.error("model_load_failed", error=error_message)
@@ -605,61 +626,52 @@ def main():
             # Track recording start time for stats
             recording_start_time = time.perf_counter()
 
-            # Record audio
-            audio_data = record_audio(
-                state_manager,
-                sample_rate=SAMPLE_RATE,
-                capture_target=capture_target,
-                log=log,
-            )
-
-            if not audio_data or state_manager.is_shutdown_requested():
-                state_manager.set_state(DaemonState.IDLE)
-                continue
-
-            # Calculate recording duration for stats
-            recording_duration_ms = int((time.perf_counter() - recording_start_time) * 1000)
-
-            # Notify user that transcription is starting
-            send_notification(
-                "🥃 spkezy - Transcribing",
-                "Processing audio",
-                not args.no_notifications,
-                log,
-            )
-            play_sound(log)
-
-            # Save to temp file
             try:
-                temp_path = save_audio_to_wav(audio_data, sample_rate=SAMPLE_RATE)
-            except Exception as e:
-                log.error("audio_save_failed", error=str(e))
-                state_manager.set_state(DaemonState.IDLE)
-                continue
+                frames: list[bytes] = []
+                session = model.stream() if isinstance(model, nemotron.Nemotron) else nullcontext()
+                with session as stream:
+                    recorded = record_audio(
+                        state_manager,
+                        stream.send if stream is not None else frames.append,
+                        require_stop=stream is not None,
+                        capture_target=capture_target,
+                        log=log,
+                    )
+                    if not recorded:
+                        state_manager.set_state(DaemonState.IDLE)
+                        continue
 
-            # Transcribe
-            state_manager.set_state(DaemonState.TRANSCRIBING)
+                    state_manager.set_state(DaemonState.TRANSCRIBING)
+                    stopped = time.perf_counter()
+                    recording_duration_ms = int((stopped - recording_start_time) * 1000)
+                    send_notification(
+                        "🥃 spkezy - Transcribing",
+                        "Processing audio",
+                        not args.no_notifications,
+                        log,
+                    )
+                    play_sound(log)
+                    if stream is not None:
+                        transcript = stream.finish()
+                    else:
+                        temp_path = save_audio_to_wav(b"".join(frames))
+                        try:
+                            transcript = transcribe_audio(model, temp_path, device, log)
+                        finally:
+                            Path(temp_path).unlink(missing_ok=True)
 
-            # Track transcription start time for stats
-            transcription_start_time = time.perf_counter()
-
-            try:
-                transcript = transcribe_audio(model, temp_path, device, log)
+                if not transcript.strip():
+                    state_manager.set_state(DaemonState.IDLE)
+                    continue
                 transcript = postprocess_transcript(transcript, postprocess_config, log)
-                transcription_duration_ms = int(
-                    (time.perf_counter() - transcription_start_time) * 1000
-                )
-            except Exception as e:
-                log.error("transcription_error", error=str(e))
-                os.unlink(temp_path)
+                if vocabulary is not None:
+                    transcript = vocabulary.correct(transcript)
+                transcription_duration_ms = int((time.perf_counter() - stopped) * 1000)
+            except Exception as exc:
+                log.error("transcription_error", error=str(exc))
+                send_error_notification(str(exc), not args.no_notifications, log)
                 state_manager.set_state(DaemonState.IDLE)
                 continue
-            finally:
-                # Clean up temp file
-                try:
-                    os.unlink(temp_path)
-                except OSError:
-                    pass
 
             if state_manager.is_shutdown_requested():
                 break

@@ -34,6 +34,9 @@ class StateManager:
 
     def set_state(self, new_state: DaemonState):
         with self._lock:
+            if new_state == DaemonState.RECORDING:
+                # A stop received during failed capture cleanup belongs to the old turn.
+                self._recording_stop_event.clear()
             self._state = new_state
 
     def request_shutdown(self):

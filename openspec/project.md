@@ -1,7 +1,7 @@
 # Project Context
 
 ## Purpose
-spkezy is a free, open-source local AI dictation tool using NVIDIA NeMo Parakeet TDT 0.6B v3. It provides GPU-accelerated or CPU-only microphone transcription with a clean CLI interface. The project prioritizes privacy (all processing is local), low latency (daemon mode keeps model loaded), and simplicity (single-purpose tool, no complex configuration).
+spkezy provides local Linux dictation. Parakeet TDT v3 is the default. Nemotron 3.5 ASR Streaming 0.6B is opt-in. The daemon keeps the selected model warm.
 
 The name "spkezy" stands for "Speakeasy" - because speech should be easy.
 
@@ -16,14 +16,14 @@ The name "spkezy" stands for "Speakeasy" - because speech should be easy.
 - **Python 3.11+** - Primary language
 - **NVIDIA NeMo Toolkit** (`nemo_toolkit[asr]`) - ASR model framework
 - **PyTorch** - Backend for inference (CPU or CUDA 12.1 builds)
-- **PyAudio** - Microphone access via PortAudio
+- **ONNX Runtime** - Optional cached Parakeet inference
+- **NeMo-Speech.cpp and websockets** - Local CPU streaming with Nemotron
 - **pyperclip** - Clipboard integration (xclip/wl-clipboard backends)
 - **structlog** - Structured logging
 - **rich** - Terminal UI (spinners, formatted output)
 
 ### System Dependencies
-- PortAudio 19 - Audio I/O library
-- PulseAudio - Linux audio server
+- PipeWire (`pw-record`) - Microphone capture
 - notify-send (libnotify) - Desktop notifications
 - xclip/wl-clipboard - X11/Wayland clipboard support
 
@@ -40,7 +40,7 @@ The name "spkezy" stands for "Speakeasy" - because speech should be easy.
 - **Target version**: Python 3.11
 - **Linting**: Ruff with rules E (pycodestyle errors), F (pyflakes), I (isort), N (pep8-naming), W (warnings), UP (pyupgrade)
 - **Type checking**: ty with default settings
-- **Formatting**: Ruff formatter (auto-applied via `make fmt`)
+- **Formatting**: Ruff formatter (auto-applied via `make fix`)
 - **Function names**: Long and descriptive to make code self-documenting; avoid abbreviations
 - **Comments**: Preserve existing comments unless provably false; add new comments only when they add value beyond obvious code behavior; avoid temporal context ("after refactor", "new implementation")
 - **Naming**: Evergreen names only (no "new", "improved", "enhanced" prefixes)
@@ -55,43 +55,40 @@ The name "spkezy" stands for "Speakeasy" - because speech should be easy.
 **Daemon Architecture:**
 - **State machine**: idle → recording → transcribing → idle
 - **IPC**: Unix socket at `$XDG_RUNTIME_DIR/spkezy-daemon.sock` (Linux-only, no Windows native support)
-- **Protocol**: JSON-based request/response over Unix socket
+- **Protocol**: Plain text commands and JSON responses over a Unix socket
 - **Threading**: Command handler thread + main thread for model operations
 - **Output silencing**: Selective stdout/stderr redirection to suppress verbose PyTorch/NeMo logs during normal operation
-- **Clipboard workflow**: Transcribe → copy to clipboard → optionally auto-type via xdotool (Linux desktop automation)
+- **Output**: Final transcript → optional LLM cleanup → Nemotron replacements → clipboard and optional Wayland auto-type
 
 **Key Design Principles:**
 - YAGNI (You Aren't Gonna Need It) - Build only what's needed now
 - Simple over complex - Prefer clear, maintainable solutions over clever optimizations
 - Readability counts - Follow Zen of Python
-- Local-first - No cloud dependencies, all processing on-device
+- Local speech recognition. LLM cleanup is an explicit opt-in.
 
 ### Testing Strategy
-- **Import testing**: `make test-import` verifies all dependencies load correctly
+- **Checks**: `make chores` runs Ruff, ty and pytest with testmon. `make test-all` runs all tests.
 - **Manual integration testing**: Use `make daemon` + `make toggle` for end-to-end workflow validation
 - **Device testing**: `make list-devices` to enumerate audio inputs and test hardware compatibility
-- **No unit test framework currently** - Project is early stage, focused on functional correctness
+- **Backend tests**: `tests/test_nemotron.py` and `tests/test_daemon.py` cover streaming without loading weights.
 
 ### Git Workflow
 - **Commit format**: Conventional Commits (e.g., `feat:`, `fix:`, `chore:`, `refactor:`)
 - **Critical rule**: NEVER use `--no-verify` when committing (enforced in global CLAUDE.md)
-- **Branching**: Feature branches off main; current development branch is `daemonify`
-- **Main branch**: `daemonify` (as indicated by gitStatus)
+- **Main branch**: `main`
 
 ## Domain Context
 
 ### Speech Recognition (ASR)
-- **Model**: NVIDIA NeMo Parakeet TDT 0.6B v3 (~1-2GB download, cached at `~/.cache/huggingface/hub`)
-- **Audio format**: 16kHz mono PCM (paInt16) - standard for speech recognition
-- **Sample rate issues**: Some devices only support 48kHz; requires device selection via `--input-device` or system default change
-- **Latency targets**:
-  - Cold start (one-shot): ~20-40s CPU, ~5-15s GPU
-  - Warm start (daemon): <1s (model pre-loaded)
+- **Parakeet**: Use the cached ONNX model if available, otherwise NeMo. Buffer audio until stop.
+- **Nemotron**: The daemon owns the local NeMo-Speech.cpp server. Each recording has its own WebSocket. Send phrase weights before PCM. Flush on stop. Never publish partial text.
+- **Audio format**: 16 kHz mono signed PCM16 from PipeWire.
+- **Setup**: See README.md for the pinned Nix build and TOML settings.
 
 ### Linux Desktop Integration
 - **Notification system**: Uses `notify-send` for recording state feedback
 - **Clipboard**: Cross-platform via pyperclip (xclip for X11, wl-paste/wl-copy for Wayland)
-- **Auto-type**: xdotool simulates keyboard input (X11 only, not Wayland-compatible)
+- **Auto-type**: `wtype` on Wayland
 - **Hotkey binding**: Delegates to window manager (e.g., Hyprland with `bind = SUPER, R, exec, ...`)
 
 ### IPC Protocol
@@ -107,22 +104,22 @@ Responses: JSON with `{"status": "ok"}` or error details
 ## Important Constraints
 
 ### Platform Support
-- **Supported**: Linux (Ubuntu/Debian), WSL2 Ubuntu
+- **Supported**: Linux with PipeWire. The bundled streaming derivation targets x86-64 NixOS.
 - **Not supported**: Windows native (no NeMo wheels), macOS (no NeMo wheels), Unix socket IPC is POSIX-only
 - **Architecture**: x86_64 only (NeMo/PyTorch wheel availability)
 
 ### Hardware Requirements
 - **CPU mode**: Any x86_64 CPU, ~2-4GB RAM, slow cold start (~20-40s)
 - **GPU mode**: NVIDIA GPU with CUDA 12.1 support, ~4-6GB VRAM, faster cold start (~5-15s)
-- **Microphone**: Any PyAudio-compatible input device (USB, built-in, PulseAudio virtual devices)
+- **Microphone**: PipeWire source
 
 ### Security & Privacy
-- **Local processing only**: No network requests during transcription (model downloads from Hugging Face Hub once)
-- **No telemetry**: No usage analytics, error reporting, or data collection
-- **Audio retention**: Temporary .wav files deleted immediately after transcription
+- Recognition runs locally. Optional LLM cleanup sends text to the configured provider.
+- Parakeet uses a temporary WAV. Nemotron sends PCM to loopback without a WAV.
+- Transcript logging and storage contain dictated text. See README.md for storage settings.
 
 ### Development Environment
-- **System libraries**: Requires PortAudio, PulseAudio development libraries installed via system package manager
+- **System audio**: Requires `pw-record` on PATH
 - **Python version**: Locked to 3.11+ (NeMo compatibility)
 - **Virtual environment**: Required (uv-managed .venv)
 
@@ -130,19 +127,18 @@ Responses: JSON with `{"status": "ok"}` or error details
 
 ### Hugging Face Hub
 - **Purpose**: Model download and caching
-- **Model ID**: `nvidia/parakeet-tdt-0.6b-v3`
-- **Cache location**: `~/.cache/huggingface/hub/`
+- **Model IDs**: `nvidia/parakeet-tdt-0.6b-v3` and `nvidia/nemotron-3.5-asr-streaming-0.6b`
+- **Model locations**: Parakeet uses Hugging Face or the ONNX cache. Nemotron uses `$XDG_DATA_HOME/spkezy/nemotron` (default `~/.local/share/spkezy/nemotron`).
 - **Network requirement**: First run only; offline thereafter
 
 ### System Audio Stack
-- **PortAudio 19**: Cross-platform audio I/O
-- **PulseAudio**: Linux audio server (ALSA plugins for device enumeration)
+- **PipeWire**: capture and device selection
 - **Hardware access**: Requires microphone permissions (usually automatic on desktop Linux)
 
 ### Desktop Environment
 - **notify-send**: Desktop notifications (optional, degrades gracefully if missing)
 - **xclip/wl-clipboard**: Clipboard access (required for primary workflow)
-- **xdotool**: Auto-type simulation (optional, X11 only)
+- **wtype**: Optional Wayland auto-type
 
 ### Python Package Indexes
 - **PyPI**: Default for most packages
