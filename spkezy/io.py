@@ -6,25 +6,39 @@ import json
 import socket
 import sys
 import threading
+from concurrent.futures import Future
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any
+
+from spkezy.dictation import DictationConfig
 
 
 class DaemonState(Enum):
     IDLE = "idle"
     RECORDING = "recording"
     TRANSCRIBING = "transcribing"
+    LOADING = "loading"
+
+
+@dataclass
+class ModelSwitch:
+    config: DictationConfig
+    reply: Future[dict[str, str]] = field(default_factory=Future)
 
 
 class StateManager:
     """Thread-safe daemon state management."""
 
-    def __init__(self):
+    def __init__(self, config: DictationConfig | None = None):
+        self.startup = config or DictationConfig()
+        self.current = self.startup
+        self.pending: ModelSwitch | None = None
         self._state = DaemonState.IDLE
         self._lock = threading.Lock()
         self._shutdown_event = threading.Event()
-        self._recording_start_event = threading.Event()
+        self._action_event = threading.Event()
         self._recording_stop_event = threading.Event()
 
     @property
@@ -32,12 +46,44 @@ class StateManager:
         with self._lock:
             return self._state
 
-    def set_state(self, new_state: DaemonState):
+    def set_state(self, new_state: DaemonState) -> None:
         with self._lock:
-            if new_state == DaemonState.RECORDING:
-                # A stop received during failed capture cleanup belongs to the old turn.
-                self._recording_stop_event.clear()
             self._state = new_state
+
+    def switch(self, model: str, style: str | None = None) -> dict[str, str]:
+        try:
+            target = self.startup.select(model, style)
+        except ValueError as exc:
+            return {"status": "error", "message": str(exc)}
+        with self._lock:
+            if self._state != DaemonState.IDLE or self.is_shutdown_requested():
+                return {"status": "error", "message": "Switching requires an idle daemon"}
+            if target == self.current:
+                return {"status": "ok", "model": target.label}
+            self._state = DaemonState.LOADING
+            self.pending = request = ModelSwitch(target)
+            self._action_event.set()
+        while not self.is_shutdown_requested():
+            try:
+                return request.reply.result(timeout=0.1)
+            except TimeoutError:
+                continue
+        return {"status": "error", "message": "Daemon shutting down"}
+
+    def complete_switch(self, error: str | None = None, *, fatal: bool = False) -> None:
+        with self._lock:
+            request = self.pending
+            assert request is not None
+            self.pending = None
+            if not fatal:
+                self._state = DaemonState.IDLE
+            if error is None:
+                self.current = request.config
+                request.reply.set_result({"status": "ok", "model": self.current.label})
+            else:
+                request.reply.set_result({"status": "error", "message": error})
+            if fatal:
+                self.request_shutdown()
 
     def request_shutdown(self):
         self._shutdown_event.set()
@@ -45,19 +91,29 @@ class StateManager:
     def is_shutdown_requested(self) -> bool:
         return self._shutdown_event.is_set()
 
-    def wait_for_start(self, timeout: float = 0.1) -> bool:
-        """Wait for start command. Returns True if start requested, False if shutdown."""
+    def wait_for_action(self, timeout: float = 0.1) -> bool:
+        """Wait for a reserved recording or model switch. Return False on shutdown."""
         while not self.is_shutdown_requested():
-            if self._recording_start_event.wait(timeout=timeout):
-                self._recording_start_event.clear()
+            if self._action_event.wait(timeout=timeout):
+                self._action_event.clear()
                 return True
         return False
 
-    def signal_start(self):
-        self._recording_start_event.set()
-
-    def signal_stop(self):
-        self._recording_stop_event.set()
+    def recording_command(self, command: str) -> DaemonState | None:
+        """Choose the toggle direction and reserve the transition under the same lock."""
+        with self._lock:
+            if self.is_shutdown_requested():
+                return None
+            if self._state == DaemonState.IDLE and command in ("start", "toggle"):
+                self._recording_stop_event.clear()
+                self._state = DaemonState.RECORDING
+                self._action_event.set()
+            elif self._state == DaemonState.RECORDING and command in ("stop", "toggle"):
+                self._state = DaemonState.TRANSCRIBING
+                self._recording_stop_event.set()
+            else:
+                return None
+            return self._state
 
     def wait_for_stop(self, timeout: float = 0.1) -> bool:
         """Check if stop was requested. Returns True if stop requested."""
@@ -183,39 +239,30 @@ class UnixSocketServer:
         """Dispatch command to appropriate handler."""
         current_state = self.state_manager.state
 
-        if cmd == "start":
-            if current_state == DaemonState.IDLE:
-                self.state_manager.signal_start()
-                self.log.info("command_start")
-                return {"status": "ok", "state": "recording"}
-            return {
-                "status": "error",
-                "message": f"Cannot start, currently {current_state.value}",
-            }
+        if cmd == "model current":
+            if current_state == DaemonState.LOADING:
+                return {"status": "error", "message": "Model is loading"}
+            return {"status": "ok", "model": self.state_manager.current.label}
 
-        if cmd == "stop":
-            if current_state == DaemonState.RECORDING:
-                self.state_manager.signal_stop()
-                self.log.info("command_stop")
-                return {"status": "ok", "state": "transcribing"}
-            return {
-                "status": "error",
-                "message": f"Cannot stop, currently {current_state.value}",
-            }
+        match cmd.split():
+            case ["model", "use", name]:
+                return self.state_manager.switch(name)
+            case ["model", "use", name, style]:
+                return self.state_manager.switch(name, style)
 
-        if cmd == "toggle":
-            if current_state == DaemonState.IDLE:
-                self.state_manager.signal_start()
-                self.log.info("command_toggle", action="started")
-                return {"status": "ok", "action": "started", "state": "recording"}
-            if current_state == DaemonState.RECORDING:
-                self.state_manager.signal_stop()
-                self.log.info("command_toggle", action="stopped")
-                return {"status": "ok", "action": "stopped", "state": "transcribing"}
-            return {
-                "status": "error",
-                "message": f"Cannot toggle while {current_state.value}",
-            }
+        if cmd in ("start", "stop", "toggle"):
+            state = self.state_manager.recording_command(cmd)
+            if state is None:
+                return {
+                    "status": "error",
+                    "message": f"Cannot {cmd} while {self.state_manager.state.value}",
+                }
+            action = "started" if state == DaemonState.RECORDING else "stopped"
+            self.log.info(f"command_{cmd}", action=action)
+            response = {"status": "ok", "state": state.value}
+            if cmd == "toggle":
+                response["action"] = action
+            return response
 
         if cmd == "status":
             return {"status": "ok", "state": current_state.value}

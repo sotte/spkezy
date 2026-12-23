@@ -34,7 +34,7 @@ Parakeet Q8 matched all three ONNX texts exactly. Nemotron batch was slower. Str
 
 *Checked 23 December 2026. Scope: downloadable weights for local, stop-to-transcribe dictation; not cloud APIs or live partials.*
 
-**Keep Parakeet v3 as the default until both machines pass.** The table ranks accuracy, not desktop suitability. Cohere Nano Q8 is the fallback dictation experiment if Nemotron makes too many errors.
+**Keep Parakeet v3 as the default until both machines pass.** The table ranks accuracy, not desktop suitability. See the [local CPU comparison](cpu-dictation-research.md) for English, German and mixed speech, latency and RAM.
 
 ### Comparable word error rates
 
@@ -54,7 +54,7 @@ All values are WER percentages (lower is better) from the [Hugging Face Open ASR
 
 **New releases worth putting in context:** [AISpeech ASR 1206][aispeech] scores **4.74% English** on the same seven sets, but its card only validates English. AISpeech's [1212 Pro][aispeech-pro] scores **4.07% English** but uses a 20.39B-parameter ensemble (59 GiB peak VRAM in the reported run). [Odesa-1 Pro][odesa] scores **4.40% English / 2.28% German**, but is a noncommercial ensemble. Newer does not necessarily mean better for a bilingual desktop daemon: [dots.scribe-mini][dots] is an English/Mandarin meeting model, not an English/German dictation comparison.
 
-**Cross-check and limits:** In Cohere's separately scored, same-run FLEURS test, English/German WER was **4.84 / 5.01** for Parakeet v3, **3.95 / 3.68** for Nano, and **2.98 / 2.45** for Transcribe 2 ([per-language table][cohere]). These results corroborate the direction, but are not interchangeable with the leaderboard's German aggregate or with other model-card runs. The benchmarks are not personal dictation and normalized WER does not measure punctuation, casing or editing effort. No local inference was run; GPU batch throughput does not predict CPU latency after releasing the hotkey. Compare the exact intended runtime and quantization on the same English/German mic clips, with post-processing off; check names, compounds, punctuation, mixed-language phrases, silence hallucinations, stop-to-text latency and peak memory.
+**Cross-check and limits:** In Cohere's separately scored, same-run FLEURS test, English/German WER was **4.84 / 5.01** for Parakeet v3, **3.95 / 3.68** for Nano, and **2.98 / 2.45** for Transcribe 2 ([per-language table][cohere]). These results corroborate the direction, but are not interchangeable with the leaderboard's German aggregate or with other model-card runs. The benchmarks are not personal dictation and normalized WER does not measure punctuation, casing or editing effort. These published scores do not measure our CPU builds. GPU batch throughput does not predict CPU latency after releasing the hotkey. Compare the exact intended runtime and quantization on the same English/German mic clips, with post-processing off; check names, compounds, punctuation, mixed-language phrases, silence hallucinations, stop-to-text latency and peak memory.
 
 [leaderboard]: https://huggingface.co/spaces/hf-audio/open_asr_leaderboard?version=1.20.1
 [parakeet]: https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
@@ -73,7 +73,7 @@ All values are WER percentages (lower is better) from the [Hugging Face Open ASR
 
 ## Replace the export and decoder
 
-[`export_onnx.py`](../spkezy/export_onnx.py) exports and consolidates weights. It does not quantize them. Both cached ONNX graphs inspected here contain only FP32 initializers, about 2.4 GiB combined. [`onnx_inference.py`](../spkezy/onnx_inference.py) implements feature extraction and greedy TDT decoding. None of the following options needs that code. Use the files built for the chosen runtime. GGUF and ONNX files are not interchangeable across all engines.
+[`export_onnx.py`](../spkezy/export_onnx.py) exports and consolidates weights. It does not quantize them. Both cached ONNX graphs inspected here contain only FP32 initializers, about 2.4 GiB combined. [`onnx_inference.py`](../spkezy/backends/onnx_inference.py) implements feature extraction and greedy TDT decoding. None of the following options needs that code. Use the files built for the chosen runtime. GGUF and ONNX files are not interchangeable across all engines.
 
 | Runtime | What to try | Trade-off |
 | --- | --- | --- |

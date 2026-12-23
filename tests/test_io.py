@@ -26,7 +26,7 @@ def test_state_manager_starts_idle_and_allows_state_transitions():
 
     assert manager.state == io.DaemonState.IDLE
 
-    manager.set_state(io.DaemonState.RECORDING)
+    manager.recording_command("start")
 
     assert manager.state == io.DaemonState.RECORDING
 
@@ -34,21 +34,21 @@ def test_state_manager_starts_idle_and_allows_state_transitions():
 def test_state_manager_can_signal_start_and_stop_events():
     manager = io.StateManager()
 
-    manager.signal_start()
-    assert manager.wait_for_start(timeout=0.01) is True
+    manager.recording_command("start")
+    assert manager.wait_for_action(timeout=0.01) is True
 
-    manager.signal_stop()
+    manager.recording_command("stop")
     assert manager.wait_for_stop(timeout=0.01) is True
 
 
 def test_stop_during_failed_turn_does_not_cancel_next_recording() -> None:
     manager = io.StateManager()
-    manager.set_state(io.DaemonState.RECORDING)
-    manager.signal_stop()
+    manager.recording_command("start")
+    manager.recording_command("stop")
     manager.set_state(io.DaemonState.IDLE)
-    manager.set_state(io.DaemonState.RECORDING)
+    manager.recording_command("start")
     assert not manager.wait_for_stop(timeout=0)
-    manager.signal_stop()
+    manager.recording_command("stop")
     assert manager.wait_for_stop(timeout=0)
 
 
@@ -78,7 +78,7 @@ def test_dispatch_command_stop_requires_recording_state(tmp_path):
 
     assert response["status"] == "error"
 
-    manager.set_state(io.DaemonState.RECORDING)
+    manager.recording_command("start")
     response = server._dispatch_command("stop")
 
     assert response["status"] == "ok"
@@ -93,12 +93,12 @@ def test_dispatch_command_toggle_handles_idle_recording_and_transcribing(tmp_pat
     assert response["status"] == "ok"
     assert response["action"] == "started"
 
-    manager.set_state(io.DaemonState.RECORDING)
+    assert manager.state == io.DaemonState.RECORDING
     response = server._dispatch_command("toggle")
     assert response["status"] == "ok"
     assert response["action"] == "stopped"
 
-    manager.set_state(io.DaemonState.TRANSCRIBING)
+    assert manager.state == io.DaemonState.TRANSCRIBING
     response = server._dispatch_command("toggle")
     assert response["status"] == "error"
 

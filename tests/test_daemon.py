@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import argparse
 import logging
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 from spkezy import daemon
 from spkezy.audio import AudioConfig
+from spkezy.backends import nemotron, parakeet
+from spkezy.dictation import DictationConfig
+from spkezy.io import ModelSwitch, StateManager
 from spkezy.output import OutputConfig
 from spkezy.postprocess import PostprocessConfig
 
@@ -33,10 +37,12 @@ class FakeLog:
 
 
 class FakeStateManager:
+    pending = None
+
     def request_shutdown(self):
         return None
 
-    def wait_for_start(self):
+    def wait_for_action(self):
         return False
 
     def is_shutdown_requested(self):
@@ -74,7 +80,7 @@ def setup_main_dependencies(monkeypatch, args):
     monkeypatch.setattr(daemon, "parse_arguments", lambda: args)
     monkeypatch.setattr(daemon, "configure_logging", lambda debug, log_file: fake_log)
     monkeypatch.setattr(daemon, "get_socket_path", lambda override=None: Path("/tmp/test.sock"))
-    monkeypatch.setattr(daemon, "StateManager", FakeStateManager)
+    monkeypatch.setattr(daemon, "StateManager", lambda config: FakeStateManager())
     monkeypatch.setattr(daemon, "UnixSocketServer", FakeSocketServer)
     monkeypatch.setattr(daemon, "setup_signal_handlers", lambda state_manager: None)
     monkeypatch.setattr(daemon, "send_notification", lambda *args, **kwargs: None)
@@ -92,22 +98,23 @@ def setup_main_dependencies(monkeypatch, args):
     )
     monkeypatch.setattr(daemon, "check_pw_record_available", lambda: None)
     monkeypatch.setattr(daemon, "get_default_source_name", lambda: "alsa_input.usb-FIFINE-00")
-    monkeypatch.setattr(daemon, "is_onnx_model_cached", lambda: False)
-    monkeypatch.setattr(daemon, "is_nemo_model_cached", lambda: True)
+    monkeypatch.setattr(parakeet, "is_onnx_model_cached", lambda: False)
+    monkeypatch.setattr(parakeet, "is_nemo_model_cached", lambda: True)
     return fake_log
 
 
-@pytest.mark.parametrize("failure", [None, "disconnect", "eof"])
+@pytest.mark.parametrize("failure", [None, "disconnect", "eof", "blank", "shutdown", "capture"])
 def test_nemotron_uses_only_complete_turns_and_returns_to_idle(
     monkeypatch: pytest.MonkeyPatch, failure: str | None
 ) -> None:
     setup_main_dependencies(monkeypatch, make_args())
     manager = MagicMock()
     manager.is_shutdown_requested.return_value = False
-    manager.wait_for_start.side_effect = [True, False]
+    manager.pending = None
+    manager.wait_for_action.side_effect = [True, False]
     manager.wait_for_stop.side_effect = [False, False, False] if failure == "eof" else [False, True]
     capture = MagicMock()
-    capture.stdout.read.side_effect = [b"audio", b""]
+    monkeypatch.setattr(daemon, "read_chunk", MagicMock(side_effect=[b"audio", b""]))
     config = {
         "dictation": {
             "backend": "nemotron",
@@ -115,29 +122,38 @@ def test_nemotron_uses_only_complete_turns_and_returns_to_idle(
             "replacements": {"homus": "Hormus"},
         }
     }
-    model = MagicMock(spec=daemon.nemotron.Nemotron)
+    model = MagicMock(spec=nemotron.Nemotron)
     stream = MagicMock()
-    model.stream.return_value = nullcontext(stream)
+    if failure == "shutdown":
+        stream.send.side_effect = lambda _: setattr(
+            manager.is_shutdown_requested, "return_value", True
+        )
+    model.session.return_value = nullcontext(stream)
     if failure == "disconnect":
         stream.finish.side_effect = ConnectionError("disconnected")
     else:
-        stream.finish.return_value = "Homus"
+        stream.finish.return_value = "  " if failure == "blank" else "Homus"
     serve = MagicMock(return_value=nullcontext(model))
     output = MagicMock()
     stats = MagicMock()
-    monkeypatch.setattr(daemon, "StateManager", lambda: manager)
+    monkeypatch.setattr(daemon, "StateManager", lambda config: manager)
     monkeypatch.setattr(daemon, "load_toml_config", lambda log: config)
-    monkeypatch.setattr(daemon.nemotron, "serve", serve)
-    monkeypatch.setattr(daemon, "start_capture", lambda **kwargs: capture)
+    monkeypatch.setattr(nemotron, "serve", serve)
+    start = MagicMock(return_value=capture)
+    if failure == "capture":
+        start.side_effect = OSError("no input")
+    monkeypatch.setattr(daemon, "start_capture", start)
     monkeypatch.setattr(daemon, "stop_capture", lambda *args, **kwargs: b"tail")
     monkeypatch.setattr(daemon, "handle_transcript_output", output)
     monkeypatch.setattr(daemon, "record_stats", stats)
 
     assert daemon.main() == 0
     serve.assert_called_once_with({"Hormus": 1})
-    expected = [b"audio"] if failure == "eof" else [b"audio", b"tail"]
+    expected = [b"audio"] if failure in ("eof", "shutdown") else [b"audio", b"tail"]
+    if failure == "capture":
+        expected = []
     assert [call.args[0] for call in stream.send.call_args_list] == expected
-    if failure == "eof":
+    if failure in ("eof", "capture", "shutdown"):
         stream.finish.assert_not_called()
     manager.set_state.assert_called_with(daemon.DaemonState.IDLE)
     if failure:
@@ -147,6 +163,94 @@ def test_nemotron_uses_only_complete_turns_and_returns_to_idle(
         output.assert_called_once()
         assert output.call_args.args == ("Hormus",)
         stats.assert_called_once()
+
+
+def test_stop_after_stalled_capture_discards_empty_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = StateManager()
+    manager.recording_command("start")
+    capture = MagicMock()
+    monkeypatch.setattr(daemon, "start_capture", lambda **kwargs: capture)
+    monkeypatch.setattr(daemon, "stop_capture", MagicMock(return_value=b""))
+
+    def stall(proc: object) -> None:
+        assert manager.recording_command("stop") == daemon.DaemonState.TRANSCRIBING
+
+    monkeypatch.setattr(daemon, "read_chunk", stall)
+    send = MagicMock()
+    assert not daemon.record_audio(manager, send)
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("model", ["parakeet", "nemotron"])
+def test_corrections_follow_cleanup_and_precede_output_and_stats(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    setup_main_dependencies(monkeypatch, make_args())
+    manager = MagicMock()
+    manager.is_shutdown_requested.return_value = False
+    manager.pending = None
+    manager.wait_for_action.side_effect = [True, False]
+    monkeypatch.setattr(daemon, "StateManager", lambda config: manager)
+    config = {"dictation": {"model": model, "replacements": {"alias": "name", "name": "wrong"}}}
+    monkeypatch.setattr(daemon, "load_toml_config", lambda log: config)
+    backend = MagicMock()
+    session = MagicMock()
+    session.finish.return_value = "raw"
+    backend.session.return_value = nullcontext(session)
+    monkeypatch.setattr(daemon, "load_backend", lambda *args: nullcontext(backend))
+    monkeypatch.setattr(daemon, "record_audio", lambda *args, **kwargs: True)
+    cleanup = MagicMock(return_value="Alias")
+    output, stats = MagicMock(), MagicMock()
+    monkeypatch.setattr(daemon, "postprocess_transcript", cleanup)
+    monkeypatch.setattr(daemon, "handle_transcript_output", output)
+    monkeypatch.setattr(daemon, "record_stats", stats)
+    assert daemon.main() == 0
+    assert cleanup.call_args.args[0] == "raw"
+    assert output.call_args.args == ("name",)
+    assert stats.call_args.kwargs["transcript"] == "name"
+
+
+@pytest.mark.parametrize("failures", [0, 1, 2])
+def test_switch_releases_model_and_recovers_or_stops(
+    monkeypatch: pytest.MonkeyPatch, failures: int
+) -> None:
+    setup_main_dependencies(monkeypatch, make_args())
+    manager = StateManager()
+    target = manager.startup.select("cohere-nano", "verbatim")
+    request = ModelSwitch(target)
+    manager.pending = request
+    monkeypatch.setattr(manager, "wait_for_action", MagicMock(side_effect=[True, False]))
+    monkeypatch.setattr(daemon, "StateManager", lambda config: manager)
+    monkeypatch.setattr(daemon, "check_installation", lambda config: None)
+    events = []
+
+    @contextmanager
+    def load(config: DictationConfig, cpu: bool, log: FakeLog) -> Iterator[MagicMock]:
+        events.append("load " + config.label)
+        if len(events) == 3 and failures:
+            raise RuntimeError("load error")
+        if len(events) == 4 and failures == 2:
+            raise RuntimeError("restore error")
+        try:
+            yield MagicMock(device="cpu")
+        finally:
+            events.append("close " + config.label)
+
+    monkeypatch.setattr(daemon, "load_backend", load)
+    assert daemon.main() == int(failures == 2)
+    assert events[:3] == ["load parakeet", "close parakeet", "load cohere-nano verbatim"]
+    response = request.reply.result(timeout=1)
+    if failures:
+        assert "load error" in response["message"]
+        assert events[3] == "load parakeet"
+        assert ("restore error" in response["message"]) == (failures == 2)
+        assert manager.is_shutdown_requested() == (failures == 2)
+        assert manager.current == manager.startup
+    else:
+        assert response == {"status": "ok", "model": target.label}
+        assert manager.current == target
+        assert StateManager(manager.startup).current.model == "parakeet"
+        assert events[-1] == "close cohere-nano verbatim"
 
 
 def test_main_exits_when_pw_record_not_found(monkeypatch):
@@ -170,7 +274,7 @@ def test_main_exits_when_pw_record_not_found(monkeypatch):
         model_load_called = True
         return object(), "cpu"
 
-    monkeypatch.setattr(daemon, "load_model", fake_load_model)
+    monkeypatch.setattr(parakeet, "load_model", fake_load_model)
 
     result = daemon.main()
 
@@ -193,7 +297,7 @@ def test_main_uses_auto_capture_target_by_default(monkeypatch):
         call_order.append("load_model")
         return object(), "cpu"
 
-    monkeypatch.setattr(daemon, "load_model", fake_load_model)
+    monkeypatch.setattr(parakeet, "load_model", fake_load_model)
 
     result = daemon.main()
 
@@ -218,7 +322,7 @@ def test_main_cli_input_device_overrides_config(monkeypatch):
         return original_resolve(device_spec, log=log)
 
     monkeypatch.setattr(daemon, "resolve_capture_target", tracking_resolve)
-    monkeypatch.setattr(daemon, "load_model", lambda force_cpu, log: (object(), "cpu"))
+    monkeypatch.setattr(parakeet, "load_model", lambda force_cpu, log: (object(), "cpu"))
 
     result = daemon.main()
 
@@ -234,7 +338,7 @@ def test_main_notifies_when_nemo_model_must_be_downloaded(monkeypatch):
         "load_audio_config",
         lambda log=None, data=None: AudioConfig(input_device="auto"),
     )
-    monkeypatch.setattr(daemon, "is_nemo_model_cached", lambda: False)
+    monkeypatch.setattr(parakeet, "is_nemo_model_cached", lambda: False)
 
     notifications: list[tuple[str, str, bool]] = []
 
@@ -242,7 +346,7 @@ def test_main_notifies_when_nemo_model_must_be_downloaded(monkeypatch):
         notifications.append((title, message, enabled))
 
     monkeypatch.setattr(daemon, "send_notification", fake_send_notification)
-    monkeypatch.setattr(daemon, "load_model", lambda force_cpu, log: (object(), "cpu"))
+    monkeypatch.setattr(parakeet, "load_model", lambda force_cpu, log: (object(), "cpu"))
 
     result = daemon.main()
 

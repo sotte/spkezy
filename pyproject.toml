@@ -1,7 +1,7 @@
 [project]
 name = "spkezy"
 version = "0.1.0"
-description = "spkezy - local Linux dictation with Parakeet or Nemotron streaming"
+description = "spkezy - local Linux dictation with Parakeet, Nemotron or Cohere Nano"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -17,6 +17,7 @@ dependencies = [
   "textual>=8.1.1",
   "websockets>=15,<17",
   "regex>=2025.11.3",
+  "transcribe-cpp==0.6.0",
 ]
 
 [project.optional-dependencies]

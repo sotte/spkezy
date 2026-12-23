@@ -43,6 +43,7 @@ def main():
         print("  start     - Start recording")
         print("  stop      - Stop recording and transcribe")
         print("  status    - Check daemon status")
+        print("  model list | current | use <name> [clean|verbatim]")
         print("  shutdown  - Shutdown the daemon")
         print("  stats     - Show usage statistics and activity heatmap")
         print("    -n N    - Show last N months (default: 3)")
@@ -61,13 +62,27 @@ def main():
         handle_stats_command()
         return
 
+    if command == "model":
+        from spkezy.dictation import MODELS, STYLES
+
+        args = sys.argv[2:]
+        if args == ["list"]:
+            for name in MODELS:
+                print(name + (f" ({', '.join(STYLES)})" if name == "cohere-nano" else ""))
+            return
+        if args != ["current"] and not (len(args) in (2, 3) and args[0] == "use"):
+            sys.exit("Usage: spkezy model list | current | use <name> [clean|verbatim]")
+        command = "model " + " ".join(args)
+
     socket_path = get_socket_path()
 
     response = send_command(command, socket_path)
 
     # Pretty print response
     if response.get("status") == "ok":
-        if command == "status":
+        if command.startswith("model "):
+            print(response["model"])
+        elif command == "status":
             print(f"✅ Daemon status: {response.get('state', 'unknown')}")
         elif command == "shutdown":
             print(f"✅ {response.get('message', 'Daemon shutting down')}")

@@ -1,5 +1,6 @@
 import signal
 import subprocess
+import sys
 from typing import cast
 
 import pytest
@@ -83,6 +84,22 @@ def test_start_capture_uses_custom_sample_rate(monkeypatch):
     capture.start_capture(sample_rate=48000)
 
     assert "--rate=48000" in spawned_cmds[0]
+
+
+def test_read_chunk_distinguishes_stalled_pipe_short_read_and_eof() -> None:
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.buffer.read(1); print('x')"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as proc:
+        assert proc.stdin is not None
+        try:
+            assert capture.read_chunk(proc) is None
+        finally:
+            proc.stdin.close()
+        proc.wait(timeout=5)
+        assert capture.read_chunk(proc) == b"x\n"
+        assert capture.read_chunk(proc) == b""
 
 
 def test_stop_capture_sends_sigint_and_reads_remaining(monkeypatch):

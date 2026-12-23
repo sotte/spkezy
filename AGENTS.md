@@ -32,8 +32,12 @@ make chores            # Run all checks, fixes, tests
 │   ├── capture.py          # PipeWire audio capture (pw-record subprocess)
 │   ├── daemon.py           # Daemon loop, recording, transcription
 │   ├── io.py               # Unix socket server + client send logic
-│   ├── nemotron.py         # Streaming server, sessions and vocabulary
-│   ├── onnx_inference.py   # Parakeet ONNX inference
+│   ├── backends/           # Model loading and per-recording sessions
+│   │   ├── parakeet.py     # Parakeet v3 (ONNX or NeMo)
+│   │   ├── onnx_inference.py
+│   │   ├── nemotron.py     # Local streaming server
+│   │   └── transcribe_cpp.py # Ultra and Nano
+│   ├── dictation.py        # Selection, vocabulary and spelling corrections
 │   ├── output.py           # Output config + clipboard/autotype helpers
 │   ├── postprocess.py      # LLM post-processing config + client
 │   ├── runtime.py          # XDG paths + socket/config helpers
@@ -46,7 +50,7 @@ make chores            # Run all checks, fixes, tests
 
 **Key design:**
 
-- State machine: idle → recording → transcribing → idle
+- State machine: idle → recording → transcribing → idle. Switch models only from idle via loading → idle.
 - Unix socket IPC at `$XDG_RUNTIME_DIR/spkezy-daemon.sock`
 - PipeWire (`pw-record`) captures 16kHz mono PCM audio
 - Parakeet transcribes a temporary WAV after stop. Nemotron streams to a daemon-owned loopback server and publishes only final text after stop.
@@ -57,6 +61,7 @@ make chores            # Run all checks, fixes, tests
 
 - Parakeet: ONNX Runtime or NeMo Toolkit and PyTorch (CPU or CUDA)
 - Nemotron: websockets and the pinned NeMo-Speech.cpp CPU runtime
+- Ultra and Nano: transcribe.cpp and Q8 weights from `contrib/dictation-models.nix`
 - pyperclip, structlog, rich
 - System: PipeWire (pw-record), notify-send, xclip/wl-clipboard
 
@@ -72,24 +77,10 @@ For comprehensive project context, see `openspec/project.md`.
 - Model downloads ~1-2GB on first run (cached at `~/.cache/huggingface/hub`)
 - Daemon startup takes a few seconds
 
-<!-- OPENSPEC:START -->
-# OpenSpec Instructions
+## OpenSpec
 
-These instructions are for AI assistants working in this project.
+Run OpenSpec with `bunx @fission-ai/openspec@latest`. The generated skills use `openspec` as shorthand. Replace that command prefix at execution time. Keep generated files unchanged.
 
-Always open `@/openspec/AGENTS.md` when the request:
-
-- Mentions planning or proposals (words like proposal, spec, change, plan)
-- Introduces new capabilities, breaking changes, architecture shifts, or big performance/security work
-- Sounds ambiguous and you need the authoritative spec before coding
-
-Use `@/openspec/AGENTS.md` to learn:
-
-- How to create and apply change proposals
-- Spec format and conventions
-- Project structure and guidelines
-
-Keep this managed block so 'openspec update' can refresh the instructions.
-
-<!-- OPENSPEC:END -->
-**Note:** Always use `bunx @fission-ai/openspec@latest` instead of `openspec`.
+- **Plan:** For a proposal, new capability, breaking change, or significant architecture, performance, or security change, read the project context and relevant specs, then use `openspec-propose`. Run `bunx @fission-ai/openspec@latest validate <id> --strict` before presenting the proposal.
+- **Apply:** Use `openspec-apply-change` after the user approves the plan.
+- **Archive:** Use `openspec-archive-change` when asked to archive a completed change. Run `bunx @fission-ai/openspec@latest validate --specs --strict` afterward.

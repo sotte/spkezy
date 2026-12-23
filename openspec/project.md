@@ -1,7 +1,7 @@
 # Project Context
 
 ## Purpose
-spkezy provides local Linux dictation. Parakeet TDT v3 is the default. Nemotron 3.5 ASR Streaming 0.6B is opt-in. The daemon keeps the selected model warm.
+spkezy provides local Linux dictation. Parakeet TDT v3 is the default. Nemotron 3.5 ASR Streaming 0.6B, Parakeet Ultra and Cohere Nano are opt-in. The daemon keeps the selected model warm.
 
 The name "spkezy" stands for "Speakeasy" - because speech should be easy.
 
@@ -53,12 +53,12 @@ The name "spkezy" stands for "Speakeasy" - because speech should be easy.
 2. **Daemon mode** (`spkezy/daemon.py`, primary) - Long-running process with IPC
 
 **Daemon Architecture:**
-- **State machine**: idle → recording → transcribing → idle
+- **State machine**: idle → recording → transcribing → idle. Model switches use idle → loading → idle.
 - **IPC**: Unix socket at `$XDG_RUNTIME_DIR/spkezy-daemon.sock` (Linux-only, no Windows native support)
 - **Protocol**: Plain text commands and JSON responses over a Unix socket
 - **Threading**: Command handler thread + main thread for model operations
 - **Output silencing**: Selective stdout/stderr redirection to suppress verbose PyTorch/NeMo logs during normal operation
-- **Output**: Final transcript → optional LLM cleanup → Nemotron replacements → clipboard and optional Wayland auto-type
+- **Output**: Final transcript → optional LLM cleanup → shared spelling replacements → clipboard and optional Wayland auto-type
 
 **Key Design Principles:**
 - YAGNI (You Aren't Gonna Need It) - Build only what's needed now
@@ -70,7 +70,7 @@ The name "spkezy" stands for "Speakeasy" - because speech should be easy.
 - **Checks**: `make chores` runs Ruff, ty and pytest with testmon. `make test-all` runs all tests.
 - **Manual integration testing**: Use `make daemon` + `make toggle` for end-to-end workflow validation
 - **Device testing**: `make list-devices` to enumerate audio inputs and test hardware compatibility
-- **Backend tests**: `tests/test_nemotron.py` and `tests/test_daemon.py` cover streaming without loading weights.
+- **Backend tests**: `tests/backends/test_nemotron.py` and `tests/test_daemon.py` cover streaming without loading weights.
 
 ### Git Workflow
 - **Commit format**: Conventional Commits (e.g., `feat:`, `fix:`, `chore:`, `refactor:`)
@@ -81,6 +81,7 @@ The name "spkezy" stands for "Speakeasy" - because speech should be easy.
 
 ### Speech Recognition (ASR)
 - **Parakeet**: Use the cached ONNX model if available, otherwise NeMo. Buffer audio until stop.
+- **Ultra and Nano**: Buffer PCM in memory for transcribe.cpp on CPU. Use Ultra phrase hints or Nano clean/verbatim style. Install Q8 weights under `$XDG_DATA_HOME/spkezy/models`.
 - **Nemotron**: The daemon owns the local NeMo-Speech.cpp server. Each recording has its own WebSocket. Send phrase weights before PCM. Flush on stop. Never publish partial text.
 - **Audio format**: 16 kHz mono signed PCM16 from PipeWire.
 - **Setup**: See README.md for the pinned Nix build and TOML settings.
@@ -96,7 +97,8 @@ Commands sent to daemon via Unix socket:
 - `start` - Begin recording (idle → recording)
 - `stop` - End recording and transcribe (recording → transcribing → idle)
 - `toggle` - Start if idle, stop if recording
-- `status` - Query current state (idle/recording/transcribing)
+- `status` - Query current state (idle/recording/transcribing/loading)
+- `model current` / `model use <name> [clean|verbatim]` - Inspect the runtime selection or switch while idle without changing startup configuration
 - `shutdown` - Gracefully terminate daemon
 
 Responses: JSON with `{"status": "ok"}` or error details

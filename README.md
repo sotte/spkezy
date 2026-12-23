@@ -5,6 +5,7 @@
 transcribes after you stop. The optional
 [Nemotron 3.5 ASR Streaming 0.6B](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)
 backend transcribes while you speak and delivers the result when you stop.
+You can also use Parakeet Ultra or Cohere Nano for local CPU dictation.
 
 > This project is [home cooked software](https://www.robinsloan.com/notes/home-cooked-app/).
 > But of course, you are free to use it as you wish.
@@ -49,6 +50,60 @@ This creates a local cache in `~/.cache/spkezy/onnx_consolidated/` and reduces
 startup from roughly **30s to ~4s** on CPU while keeping transcription quality aligned
 with the NeMo path.
 
+### Switch models without restarting
+
+```bash
+uv run spkezy model list                    # Supported models, even when offline
+uv run spkezy model current                 # Running model and Nano style
+uv run spkezy model use parakeet-ultra
+uv run spkezy model use cohere-nano clean
+uv run spkezy model use cohere-nano verbatim
+uv run spkezy model use nemotron
+uv run spkezy model use parakeet            # Back to Parakeet v3
+```
+
+Install the desired model first. Switch only while idle. Wait for the command
+to print the new selection before recording. Loading one model releases the
+previous one. If loading fails, spkezy tries to restore the previous model;
+if that also fails, restart the daemon. A switch never writes your TOML.
+Omit the Nano style to use the configured style. Restarting restores the
+startup selection. The `dictation.model` setting takes precedence over the
+legacy `dictation.backend` key.
+
+### Parakeet Ultra and Cohere Nano (optional, CPU)
+
+Install both Q8 models (~1.27 GB total) on NixOS:
+
+```bash
+data="${XDG_DATA_HOME:-$HOME/.local/share}/spkezy"
+mkdir -p "$data"
+nix-build contrib/dictation-models.nix -o "$data/models"
+```
+
+The Python dependency includes transcribe.cpp 0.6.0. On other Linux systems,
+put the same two [pinned GGUF files](contrib/dictation-models.nix) in that
+directory as `parakeet-ultra.gguf` and `cohere-nano.gguf`. The daemon does not
+download these files. See the [CPU measurements](docs/cpu-dictation-research.md).
+
+Set the startup model in `~/.config/spkezy/config.toml` and restart the daemon:
+
+```toml
+[dictation]
+model = "parakeet-ultra"  # or "cohere-nano"
+
+[dictation.parakeet-ultra]
+vocabulary = ["PipeWire", "NixOS", "Straße von Hormus"]
+
+[dictation.cohere-nano]
+style = "clean"           # or "verbatim"
+```
+
+Both detect language automatically and transcribe on stop. Ultra uses phrases
+as hints, not guaranteed spellings. Nano does not take hints. Its default
+`clean` style removes fillers, repetitions and false starts without an LLM.
+Use `verbatim` to retain them. For exact spelling corrections on any model,
+use `[dictation.replacements]` as shown below.
+
 ### Streaming dictation on NixOS (optional, x86-64 CPU)
 
 Choose Nemotron for less waiting after stop, not for higher accuracy.
@@ -68,7 +123,7 @@ Add these sections to `~/.config/spkezy/config.toml`:
 
 ```toml
 [dictation]
-backend = "nemotron"
+model = "nemotron"
 
 [dictation.boost]
 PipeWire = 1.75
@@ -84,7 +139,7 @@ low: higher weights can insert unrelated terms. An optional `phrases` list under
 `[dictation]` uses boost 1 unless overridden. Replacements match whole words or phrases,
 ignore case and run once after optional LLM cleanup, before output and stats.
 Quote phrases with spaces or dots, e.g. `"Nix OS" = "NixOS"`.
-Both tables apply only to Nemotron.
+Boosts apply only to Nemotron. Replacements apply to every model.
 
 Restart the existing daemon. For the bundled systemd unit, run
 `systemctl --user restart spkezy-daemon`. Use the actual unit name if you
@@ -94,7 +149,7 @@ The daemon starts and stops its own loopback server. It streams PipeWire audio
 during dictation, detects the language automatically and sends only the final
 text to the usual output after stop. Phrase boosting needs no LLM. The Nix
 package pins a tokenizer-equipped model because the v0.3.1 default download
-ignores phrase boosts. Set `backend = "parakeet"` and restart to restore the default.
+ignores phrase boosts. Set `model = "parakeet"` and restart to restore the default.
 If the runtime or weights are missing, startup fails instead of downloading a model.
 
 ### Auto-start on login (optional)
@@ -123,7 +178,7 @@ Location: `$XDG_CONFIG_HOME/spkezy/config.toml` (or `~/.config/spkezy/config.tom
 input_device = "auto"          # "auto" | "default" | PipeWire source name
 
 [dictation]
-backend = "parakeet"           # "parakeet" | "nemotron" (install first)
+model = "parakeet"             # Default. The legacy backend key works if model is absent.
 
 [output]                        # See "Output Behavior" section
 post_clipboard_action = "none"  # "none" | "autotype" (see Output Behavior)
@@ -252,8 +307,12 @@ for the full suite. The Nemotron unit tests do not require downloaded models.
 │   ├── capture.py          # PipeWire audio capture (pw-record subprocess)
 │   ├── daemon.py           # Daemon loop, recording, transcription
 │   ├── io.py               # Unix socket server + client send logic
-│   ├── nemotron.py         # Streaming server, sessions and vocabulary
-│   ├── onnx_inference.py   # Parakeet ONNX inference
+│   ├── backends/           # Model loading and per-recording sessions
+│   │   ├── parakeet.py     # Parakeet v3 (ONNX or NeMo)
+│   │   ├── onnx_inference.py
+│   │   ├── nemotron.py     # Local streaming server
+│   │   └── transcribe_cpp.py # Ultra and Nano
+│   ├── dictation.py        # Selection, vocabulary and spelling corrections
 │   ├── output.py           # Output config + clipboard/autotype helpers
 │   ├── postprocess.py      # LLM post-processing config + client
 │   ├── runtime.py          # XDG paths + socket/config helpers

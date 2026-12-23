@@ -9,62 +9,14 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-import regex
 from websockets.sync.client import connect
 from websockets.sync.connection import Connection
 
 from spkezy.audio import SAMPLE_RATE
 from spkezy.runtime import get_data_dir
-
-
-@dataclass
-class Vocabulary:
-    boost: dict[str, float]
-    replacements: dict[str, str]
-
-    def correct(self, text: str) -> str:
-        if not self.replacements:
-            return text
-        # Longest first, in one pass so replacements cannot trigger more replacements.
-        phrases = list(self.replacements)
-        phrases.sort(key=len, reverse=True)
-        pattern = r"(?<!\w)(?:" + "|".join(regex.escape(p) for p in phrases) + r")(?!\w)"
-        return regex.sub(
-            pattern,
-            lambda m: self.replacements.get(m[0].casefold(), m[0]),
-            text,
-            flags=regex.IGNORECASE | regex.FULLCASE,
-        )
-
-
-def load_dictation_config(data: dict[str, Any]) -> Vocabulary | None:
-    """Return the Nemotron vocabulary, or None for the default Parakeet backend."""
-    section = data.get("dictation", {})
-    if not isinstance(section, dict):
-        raise ValueError("Expected a [dictation] table")
-    backend = section.get("backend", "parakeet")
-    if backend == "parakeet":
-        return None
-    if backend != "nemotron":
-        raise ValueError("dictation.backend must be 'parakeet' or 'nemotron'")
-    phrases = section.get("phrases", [])
-    if not isinstance(phrases, list) or not all(isinstance(p, str) and p.strip() for p in phrases):
-        raise ValueError("dictation.phrases must be a list of non-empty strings")
-    boost = {p.strip(): 1.0 for p in phrases}
-    weights = section.get("boost", {})
-    aliases = section.get("replacements", {})
-    for name, table in (("boost", weights), ("replacements", aliases)):
-        if not isinstance(table, dict) or not all(key.strip() for key in table):
-            raise ValueError(f"dictation.{name} must be a table with non-empty keys")
-    for phrase, weight in weights.items():
-        if type(weight) not in (int, float) or not 0 < weight <= 5:
-            raise ValueError(f"dictation.boost.{phrase} must be greater than 0 and at most 5")
-        boost[phrase.strip()] = weight
-    if not all(isinstance(value, str) and value.strip() for value in aliases.values()):
-        raise ValueError("dictation.replacements values must be non-empty strings")
-    return Vocabulary(boost, {k.strip().casefold(): v for k, v in aliases.items()})
 
 
 class Dictation:
@@ -99,13 +51,14 @@ class Dictation:
 
 @dataclass
 class Nemotron:
+    device = "cpu"
     process: subprocess.Popen[bytes]
     port: int
     key: str
     boost: dict[str, float]
 
     @contextmanager
-    def stream(self) -> Iterator[Dictation]:
+    def session(self) -> Iterator[Dictation]:
         if self.process.poll() is not None:
             raise RuntimeError("NeMo-Speech.cpp exited. Restart spkezy.")
         with connect(
@@ -129,13 +82,18 @@ class Nemotron:
             yield Dictation(ws)
 
 
-@contextmanager
-def serve(boost: dict[str, float]) -> Iterator[Nemotron]:
+def installation_paths() -> tuple[Path, Path]:
     root = get_data_dir() / "nemotron"
     binary = root / "bin/nemo-speech"
     model = root / "model.gguf"
     if not binary.is_file() or not model.is_file():
         raise FileNotFoundError(f"Missing Nemotron installation in {root}. See README.md.")
+    return binary, model
+
+
+@contextmanager
+def serve(boost: dict[str, float]) -> Iterator[Nemotron]:
+    binary, model = installation_paths()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -163,7 +121,7 @@ def serve(boost: dict[str, float]) -> Iterator[Nemotron]:
             deadline = time.monotonic() + 30
             while True:
                 try:
-                    with server.stream():
+                    with server.session():
                         break
                 except ConnectionRefusedError:
                     if time.monotonic() >= deadline:

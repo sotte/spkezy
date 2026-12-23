@@ -6,27 +6,26 @@ import logging
 import signal
 import subprocess
 import sys
-import tempfile
 import time
-import warnings
-import wave
 from collections.abc import Callable
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
 import structlog
 
-from spkezy import nemotron
 from spkezy.audio import load_audio_config, resolve_capture_target
+from spkezy.backends import Backend, check_installation, load_backend, parakeet
 from spkezy.capture import (
     SAMPLE_RATE,
     check_pw_record_available,
     get_default_source_name,
     list_pipewire_sources,
+    read_chunk,
     start_capture,
     stop_capture,
 )
+from spkezy.dictation import load_dictation_config
 from spkezy.io import DaemonState, StateManager, UnixSocketServer
 from spkezy.output import is_wayland_session, load_output_config
 from spkezy.postprocess import load_postprocess_config, postprocess_transcript
@@ -291,84 +290,10 @@ def auto_type_text(text: str, delay_ms: int, log=None):
 
 
 ########################################################################################
-# Model Loading
-MODEL_NAME = "nvidia/parakeet-tdt-0.6b-v3"
-HF_MODEL_CACHE_DIR = Path.home() / ".cache/huggingface/hub/models--nvidia--parakeet-tdt-0.6b-v3"
-
-
-def is_onnx_model_cached() -> bool:
-    from spkezy.onnx_inference import is_onnx_cached
-
-    return is_onnx_cached()
-
-
-def is_nemo_model_cached() -> bool:
-    snapshots_dir = HF_MODEL_CACHE_DIR / "snapshots"
-    return snapshots_dir.exists() and any(path.is_file() for path in snapshots_dir.rglob("*"))
-
-
-def load_model(force_cpu: bool, log: Any) -> tuple[Any, str]:
-    """Load ASR model - uses ONNX cache if available, falls back to NeMo."""
-    # Suppress warnings
-    warnings.filterwarnings("ignore")
-
-    # Try ONNX path first (much faster: ~4s vs ~30s)
-    if is_onnx_model_cached():
-        from spkezy.onnx_inference import load_onnx_model
-
-        return load_onnx_model(log)
-
-    # Fall back to NeMo
-    log.info("model_loading_start", model=MODEL_NAME, backend="nemo")
-
-    # Lazy imports - only load when actually starting daemon
-    import nemo.collections.asr as nemo_asr
-    import torch
-
-    # Detect device
-    use_cuda = torch.cuda.is_available() and not force_cpu
-    device = "cuda" if use_cuda else "cpu"
-
-    # Log device info
-    if torch.cuda.is_available():
-        gpu_name = torch.cuda.get_device_name(0)
-        if use_cuda:
-            cap = torch.cuda.get_device_capability()
-            log.info(
-                "device_detected",
-                device="cuda",
-                gpu=gpu_name,
-                cuda_capability=f"{cap[0]}.{cap[1]}",
-            )
-        else:
-            log.info(
-                "device_detected",
-                device="cpu",
-                note="GPU available but using CPU (--cpu flag)",
-                gpu=gpu_name,
-            )
-    else:
-        log.info("device_detected", device="cpu", note="No CUDA GPU detected")
-
-    # Load model
-    t_start = time.perf_counter()
-    model = nemo_asr.models.ASRModel.from_pretrained(MODEL_NAME)
-    # Move to device
-    model.to(device)
-    model.eval()
-    t_end = time.perf_counter()
-
-    log.info("model_loaded", device=device, load_time_seconds=round(t_end - t_start, 1))
-
-    return model, device
-
-
-########################################################################################
 # Audio Recording
 def record_audio(
     state_manager: StateManager,
     on_chunk: Callable[[bytes], None],
-    require_stop: bool = False,
     sample_rate: int = SAMPLE_RATE,
     capture_target: str | None = None,
     log: Any | None = None,
@@ -386,8 +311,6 @@ def record_audio(
     if log:
         log.info("recording_started", target=capture_target or "system-default")
 
-    state_manager.set_state(DaemonState.RECORDING)
-
     try:
         while not state_manager.is_shutdown_requested():
             if state_manager.wait_for_stop(timeout=0):
@@ -395,12 +318,11 @@ def record_audio(
                     log.info("recording_stopped", chunks=chunks)
                 break
 
-            assert proc.stdout is not None
-            chunk = proc.stdout.read(2048)
+            chunk = read_chunk(proc)
+            if chunk is None:
+                continue
             if not chunk:
-                if require_stop and not state_manager.wait_for_stop(timeout=0):
-                    raise RuntimeError("Audio capture ended before stop. Dictation discarded.")
-                break
+                raise RuntimeError("Audio capture ended before stop. Dictation discarded.")
             on_chunk(chunk)
             chunks += 1
     finally:
@@ -410,49 +332,6 @@ def record_audio(
     if remaining:
         on_chunk(remaining)
     return bool(chunks or remaining)
-
-
-def save_audio_to_wav(audio_data: bytes, sample_rate: int = 16000) -> str:
-    """Save audio data to temporary WAV file. Returns path."""
-    tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-
-    with wave.open(tmp.name, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)  # 16-bit
-        wf.setframerate(sample_rate)
-        wf.writeframes(audio_data)
-
-    return tmp.name
-
-
-########################################################################################
-# Transcription
-def transcribe_audio(model, audio_path: str, device: str, log) -> str:
-    """Transcribe audio file using NeMo model."""
-    log.info("transcription_started")
-
-    t_start = time.perf_counter()
-    try:
-        result = model.transcribe([audio_path], verbose=False)
-
-        if isinstance(result, list) and len(result) > 0:
-            first = result[0]
-            transcript = getattr(first, "text", first if isinstance(first, str) else str(first))
-        else:
-            transcript = str(result)
-
-        t_end = time.perf_counter()
-        log.info(
-            "transcription_completed",
-            length=len(transcript),
-            time_seconds=round(t_end - t_start, 3),
-        )
-
-        return transcript
-
-    except Exception as e:
-        log.error("transcription_failed", error=str(e))
-        raise
 
 
 def handle_transcript_output(
@@ -499,6 +378,22 @@ def main() -> int:
         return _main(stack)
 
 
+def _record_turn(
+    model: Backend,
+    state_manager: StateManager,
+    capture_target: str | None,
+    notify: bool,
+    log: Any,
+) -> tuple[str, float] | None:
+    with model.session() as session:
+        if not record_audio(state_manager, session.send, capture_target=capture_target, log=log):
+            return None
+        stopped = time.perf_counter()
+        send_notification("🥃 spkezy - Transcribing", "Processing audio", notify, log)
+        play_sound(log)
+        return session.finish(), stopped
+
+
 def _main(stack: ExitStack) -> int:
     startup_start = time.perf_counter()
     args = parse_arguments()
@@ -514,19 +409,19 @@ def _main(stack: ExitStack) -> int:
 
     log = configure_logging(args.debug, args.log_file)
     socket_path = get_socket_path(args.socket_path)
-    state_manager = StateManager()
     config_data = load_toml_config(log)
     postprocess_config = load_postprocess_config(log, data=config_data)
     try:
         output_config = load_output_config(log, data=config_data)
         audio_config = load_audio_config(log, data=config_data)
-        vocabulary = nemotron.load_dictation_config(config_data)
+        config = load_dictation_config(config_data)
     except ValueError as exc:
         error_message = str(exc)
         log.error("config_invalid", error=error_message)
         send_error_notification(error_message, not args.no_notifications, log)
         return 1
 
+    state_manager = StateManager(config)
     setup_signal_handlers(state_manager)
 
     log.info("daemon_starting", version="3.0", socket_path=str(socket_path))
@@ -547,23 +442,11 @@ def _main(stack: ExitStack) -> int:
     default_source = get_default_source_name()
     input_description = capture_target or default_source or "system-default"
 
-    if vocabulary is not None:
-        loading_message = "Loading Nemotron (CPU)..."
-    elif is_onnx_model_cached():
-        loading_message = "Loading speech model..."
-    elif is_nemo_model_cached():
-        loading_message = "Loading speech model (NeMo backend)..."
-    else:
-        loading_message = (
-            "First run: downloading ~2.5GB speech model. "
-            "Daemon will be ready when download finishes."
-        )
-        log.info(
-            "model_download_required",
-            model=MODEL_NAME,
-            cache_dir=str(HF_MODEL_CACHE_DIR),
-            size="~2.5GB",
-        )
+    loading_message = (
+        parakeet.loading_message(log)
+        if config.model == "parakeet"
+        else f"Loading {config.label} (CPU)..."
+    )
 
     send_notification(
         "🥃 spkezy - Loading Model",
@@ -573,12 +456,7 @@ def _main(stack: ExitStack) -> int:
     )
 
     try:
-        if vocabulary is None:
-            model, device = load_model(args.cpu, log)
-        else:
-            model = stack.enter_context(nemotron.serve(vocabulary.boost))
-            device = "cpu"
-            log.info("model_loaded", backend="nemotron", device=device)
+        model = stack.enter_context(load_backend(config, args.cpu, log))
     except Exception as e:
         error_message = str(e)
         log.error("model_load_failed", error=error_message)
@@ -592,7 +470,7 @@ def _main(stack: ExitStack) -> int:
 
     send_notification(
         "🥃 spkezy - Ready",
-        f"Model loaded on {device}; input: {input_description}",
+        f"{config.label} loaded on {model.device}; input: {input_description}",
         not args.no_notifications,
         log,
     )
@@ -601,7 +479,7 @@ def _main(stack: ExitStack) -> int:
     log.info(
         "daemon_ready",
         startup_seconds=startup_seconds,
-        commands=["start", "stop", "toggle", "status", "shutdown"],
+        commands=["start", "stop", "toggle", "status", "shutdown", "model"],
         capture_target=capture_target,
         input_description=input_description,
         sample_rate=SAMPLE_RATE,
@@ -610,9 +488,37 @@ def _main(stack: ExitStack) -> int:
     # Main loop
     try:
         while not state_manager.is_shutdown_requested():
-            # Wait for start command
-            if not state_manager.wait_for_start():
+            if not state_manager.wait_for_action():
                 break
+            if state_manager.pending is not None:
+                target = state_manager.pending.config
+                try:
+                    check_installation(target)
+                except Exception as exc:
+                    state_manager.complete_switch(str(exc))
+                    continue
+
+                # Release all weights before loading another model, including on rollback.
+                stack.close()
+                del model
+                try:
+                    model = stack.enter_context(load_backend(target, args.cpu, log))
+                except Exception as exc:
+                    error = f"Cannot load {target.label}: {exc}"
+                    log.error("model_load_failed", error=error)
+                    try:
+                        model = stack.enter_context(load_backend(config, args.cpu, log))
+                    except Exception as recovery:
+                        error += f"; cannot restore {config.label}: {recovery}"
+                        log.error("model_recovery_failed", error=error)
+                        state_manager.complete_switch(error, fatal=True)
+                        return 1
+                    state_manager.complete_switch(error)
+                else:
+                    config = target
+                    log.info("model_loaded", model=config.label, device=model.device)
+                    state_manager.complete_switch()
+                continue
 
             log.info("recording_triggered")
             send_notification(
@@ -627,45 +533,19 @@ def _main(stack: ExitStack) -> int:
             recording_start_time = time.perf_counter()
 
             try:
-                frames: list[bytes] = []
-                session = model.stream() if isinstance(model, nemotron.Nemotron) else nullcontext()
-                with session as stream:
-                    recorded = record_audio(
-                        state_manager,
-                        stream.send if stream is not None else frames.append,
-                        require_stop=stream is not None,
-                        capture_target=capture_target,
-                        log=log,
-                    )
-                    if not recorded:
-                        state_manager.set_state(DaemonState.IDLE)
-                        continue
-
-                    state_manager.set_state(DaemonState.TRANSCRIBING)
-                    stopped = time.perf_counter()
-                    recording_duration_ms = int((stopped - recording_start_time) * 1000)
-                    send_notification(
-                        "🥃 spkezy - Transcribing",
-                        "Processing audio",
-                        not args.no_notifications,
-                        log,
-                    )
-                    play_sound(log)
-                    if stream is not None:
-                        transcript = stream.finish()
-                    else:
-                        temp_path = save_audio_to_wav(b"".join(frames))
-                        try:
-                            transcript = transcribe_audio(model, temp_path, device, log)
-                        finally:
-                            Path(temp_path).unlink(missing_ok=True)
-
+                result = _record_turn(
+                    model, state_manager, capture_target, not args.no_notifications, log
+                )
+                if result is None:
+                    state_manager.set_state(DaemonState.IDLE)
+                    continue
+                transcript, stopped = result
+                recording_duration_ms = int((stopped - recording_start_time) * 1000)
                 if not transcript.strip():
                     state_manager.set_state(DaemonState.IDLE)
                     continue
                 transcript = postprocess_transcript(transcript, postprocess_config, log)
-                if vocabulary is not None:
-                    transcript = vocabulary.correct(transcript)
+                transcript = config.correct(transcript)
                 transcription_duration_ms = int((time.perf_counter() - stopped) * 1000)
             except Exception as exc:
                 log.error("transcription_error", error=str(exc))
@@ -703,7 +583,7 @@ def _main(stack: ExitStack) -> int:
                     recording_duration_ms=recording_duration_ms,
                     transcription_duration_ms=transcription_duration_ms,
                     transcript=transcript,
-                    compute_device=device,
+                    compute_device=model.device,
                     audio_input_device=input_description,
                 )
             except Exception as e:

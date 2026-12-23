@@ -7,6 +7,8 @@ system settings, pw-record automatically captures from the new device.
 
 from __future__ import annotations
 
+import os
+import select
 import shutil
 import signal
 import subprocess
@@ -63,6 +65,14 @@ def start_capture(
         stderr=subprocess.PIPE,
     )
     return proc
+
+
+def read_chunk(proc: subprocess.Popen[bytes]) -> bytes | None:
+    """Return None on timeout so a silent pipe cannot block stop or shutdown."""
+    assert proc.stdout is not None
+    if not select.select([proc.stdout], [], [], 0.1)[0]:
+        return None
+    return os.read(proc.stdout.fileno(), CHUNK_SIZE)
 
 
 def stop_capture(proc: subprocess.Popen[bytes], log: Any | None = None) -> bytes:

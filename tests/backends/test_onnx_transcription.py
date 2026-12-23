@@ -8,12 +8,12 @@ from pathlib import Path
 
 import pytest
 
-SAMPLES_DIR = Path(__file__).parent.parent / "samples"
+SAMPLES_DIR = Path(__file__).parents[2] / "samples"
 
 
 def _onnx_cached() -> bool:
     try:
-        from spkezy.onnx_inference import is_onnx_cached
+        from spkezy.backends.onnx_inference import is_onnx_cached
 
         return is_onnx_cached()
     except ImportError:
@@ -41,7 +41,7 @@ def _word_error_rate(reference: str, hypothesis: str) -> float:
 
 @pytest.fixture(scope="module")
 def onnx_model():
-    from spkezy.onnx_inference import load_onnx_model
+    from spkezy.backends.onnx_inference import load_onnx_model
 
     model, _ = load_onnx_model()
     return model
